@@ -1,0 +1,533 @@
+[
+  {
+    "function": {
+      "name": "ask_user",
+      "description": "Задать пользователю вопрос и остановить выполнение до его ответа. Использовать только когда не хватает данных, есть неоднозначность, объект не найден или нужно явное подтверждение перед действием.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string",
+            "description": "Один понятный текст пользователю со всеми нужными уточнениями."
+          }
+        },
+        "required": ["question"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "reply",
+      "description": "Отправить пользователю обычный текст без изменений на доске и без ожидания ответа. Использовать для информационных ответов, объяснения ограничений и других случаев, когда действия на доске не нужны.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "Краткий обычный текст для пользователя."
+          }
+        },
+        "required": ["message"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "create_list",
+      "description": "Создать новую колонку на доске.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "list_name": {
+            "type": "string",
+            "description": "Точное название новой колонки."
+          }
+        },
+        "required": ["list_name"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "update_list",
+      "description": "Переименовать существующую колонку. Использовать только если колонка точно найдена в снэпшоте доски.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "list_name": {
+            "type": "string",
+            "description": "Точное текущее название колонки из снэпшота."
+          },
+          "list_new_name": {
+            "type": "string",
+            "description": "Новое название колонки."
+          }
+        },
+        "required": ["list_name", "list_new_name"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "delete_list",
+      "description": "Удалить колонку с доски. Использовать только после явного подтверждения пользователя. Вызывать только если колонка пустая по снэпшоту доски.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "list_name": {
+            "type": "string",
+            "description": "Точное название пустой колонки для удаления."
+          }
+        },
+        "required": ["list_name"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "show_card",
+      "description": "Показать детальную информацию по карточке без изменений на доске. Использовать когда пользователь просит показать, открыть или посмотреть карточку.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки из снэпшота."
+          }
+        },
+        "required": ["card_title"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "create_card",
+      "description": "Создать новую карточку в указанной колонке. Все поля кроме title и column необязательные. Передавать только те необязательные поля, которые пользователь явно указал или подтвердил.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Название новой карточки."
+          },
+          "column": {
+            "type": "string",
+            "description": "Точное название существующей колонки из снэпшота."
+          },
+          "description": {
+            "type": "string",
+            "description": "Описание карточки."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Список существующих лейблов доски."
+          },
+          "checklist_name": {
+            "type": "string",
+            "description": "Название нового чек-листа на карточке."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Пункты чек-листа. Использовать вместе с checklist_name."
+          },
+          "comment": {
+            "type": "string",
+            "description": "Первый комментарий к карточке."
+          }
+        },
+        "required": ["title", "column"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "update_card",
+      "description": "Изменить существующую карточку: название, описание или полный список лейблов. Использовать только если карточка точно найдена в снэпшоте. Для перемещения карточки использовать move_card.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное текущее название карточки из снэпшота."
+          },
+          "title": {
+            "type": "string",
+            "description": "Новое название карточки."
+          },
+          "description": {
+            "type": "string",
+            "description": "Новое описание карточки."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Полный новый список лейблов карточки. Полностью заменяет текущие лейблы."
+          }
+        },
+        "required": ["card_title"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "move_card",
+      "description": "Переместить одну или несколько карточек в одну целевую колонку. Использовать только для перемещения. Не использовать для других изменений карточек.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название одной карточки. Использовать, если перемещается одна карточка."
+          },
+          "card_titles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Массив точных названий карточек. Использовать, если несколько карточек перемещаются в одну колонку."
+          },
+          "column": {
+            "type": "string",
+            "description": "Точное название целевой колонки из снэпшота."
+          }
+        },
+        "required": ["column"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "delete_card",
+      "description": "Удалить карточку с доски. Необратимое действие. Использовать только после явного подтверждения пользователя.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки для удаления."
+          }
+        },
+        "required": ["card_title"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "create_label",
+      "description": "Создать новый лейбл на доске.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "label_name": {
+            "type": "string",
+            "description": "Название нового лейбла."
+          }
+        },
+        "required": ["label_name"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "update_label",
+      "description": "Переименовать существующий лейбл. Использовать только если лейбл точно найден в снэпшоте.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "label_name": {
+            "type": "string",
+            "description": "Точное текущее название лейбла."
+          },
+          "label_new_name": {
+            "type": "string",
+            "description": "Новое название лейбла."
+          }
+        },
+        "required": ["label_name", "label_new_name"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "delete_label",
+      "description": "Удалить лейбл с доски. Использовать только после явного подтверждения пользователя. Удаление снимает лейбл со всех карточек.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "label_name": {
+            "type": "string",
+            "description": "Точное название лейбла для удаления."
+          }
+        },
+        "required": ["label_name"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "add_comment",
+      "description": "Добавить комментарий к существующей карточке.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "comment": {
+            "type": "string",
+            "description": "Текст нового комментария."
+          }
+        },
+        "required": ["card_title", "comment"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "edit_comment",
+      "description": "Изменить существующий комментарий карточки. Комментарий ищется по уникальному фрагменту текста. Если найдено несколько совпадений, сначала нужно уточнение у пользователя.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "comment_search": {
+            "type": "string",
+            "description": "Уникальный фрагмент текущего комментария."
+          },
+          "new_comment": {
+            "type": "string",
+            "description": "Полный новый текст комментария."
+          }
+        },
+        "required": ["card_title", "comment_search", "new_comment"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "delete_comment",
+      "description": "Удалить существующий комментарий карточки по уникальному фрагменту текста.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "comment_search": {
+            "type": "string",
+            "description": "Уникальный фрагмент комментария для удаления."
+          }
+        },
+        "required": ["card_title", "comment_search"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "checklist_create",
+      "description": "Создать новый чек-лист на карточке. Использовать только если карточка существует и чек-листа с таким названием на ней ещё нет.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "checklist_name": {
+            "type": "string",
+            "description": "Название нового чек-листа."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Список пунктов нового чек-листа."
+          }
+        },
+        "required": ["card_title", "checklist_name", "items"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "checklist_rename",
+      "description": "Переименовать существующий чек-лист на карточке.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "checklist_name": {
+            "type": "string",
+            "description": "Текущее название чек-листа."
+          },
+          "new_checklist_name": {
+            "type": "string",
+            "description": "Новое название чек-листа."
+          }
+        },
+        "required": ["card_title", "checklist_name", "new_checklist_name"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "checklist_delete_list",
+      "description": "Удалить весь чек-лист с карточки вместе со всеми пунктами.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "checklist_name": {
+            "type": "string",
+            "description": "Название удаляемого чек-листа."
+          }
+        },
+        "required": ["card_title", "checklist_name"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "checklist_add",
+      "description": "Добавить новый пункт в существующий чек-лист карточки. Использовать только если чек-лист уже однозначно определён.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "checklist_name": {
+            "type": "string",
+            "description": "Название существующего чек-листа."
+          },
+          "item": {
+            "type": "string",
+            "description": "Текст нового пункта."
+          }
+        },
+        "required": ["card_title", "checklist_name", "item"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "checklist_update",
+      "description": "Переименовать существующий пункт чек-листа.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "checklist_name": {
+            "type": "string",
+            "description": "Название чек-листа."
+          },
+          "item": {
+            "type": "string",
+            "description": "Текущий текст пункта."
+          },
+          "new_item": {
+            "type": "string",
+            "description": "Новый текст пункта."
+          }
+        },
+        "required": ["card_title", "checklist_name", "item", "new_item"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "checklist_complete",
+      "description": "Отметить пункт чек-листа как выполненный.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "checklist_name": {
+            "type": "string",
+            "description": "Название чек-листа."
+          },
+          "item": {
+            "type": "string",
+            "description": "Точный текст пункта."
+          }
+        },
+        "required": ["card_title", "checklist_name", "item"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "checklist_uncomplete",
+      "description": "Снять отметку выполнения с пункта чек-листа.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "checklist_name": {
+            "type": "string",
+            "description": "Название чек-листа."
+          },
+          "item": {
+            "type": "string",
+            "description": "Точный текст пункта."
+          }
+        },
+        "required": ["card_title", "checklist_name", "item"]
+      }
+    }
+  },
+  {
+    "function": {
+      "name": "checklist_delete",
+      "description": "Удалить один пункт из чек-листа.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "card_title": {
+            "type": "string",
+            "description": "Точное название карточки."
+          },
+          "checklist_name": {
+            "type": "string",
+            "description": "Название чек-листа."
+          },
+          "item": {
+            "type": "string",
+            "description": "Точный текст пункта для удаления."
+          }
+        },
+        "required": ["card_title", "checklist_name", "item"]
+      }
+    }
+  }
+]
