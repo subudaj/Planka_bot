@@ -22,6 +22,7 @@ from src.integrations.forum_topics import (
     sync_topic_title_with_card,
 )
 from src.config import Settings
+from src.logging_pipeline import new_pipeline_trace
 from src.nlp.contracts import ParsedCommand
 from src.nlp.service import NlpService
 from src.planka.client import PlankaClient
@@ -1328,6 +1329,7 @@ class BotHandlers:
         cards = included.get("cards", []) if isinstance(included.get("cards", []), list) else []
         labels = included.get("labels", []) if isinstance(included.get("labels", []), list) else []
         card_labels = included.get("cardLabels", []) if isinstance(included.get("cardLabels", []), list) else []
+        task_lists = included.get("taskLists", []) if isinstance(included.get("taskLists", []), list) else []
         tasks = included.get("tasks", []) if isinstance(included.get("tasks", []), list) else []
 
         labels_by_id: dict[str, str] = {}
@@ -1348,16 +1350,30 @@ class BotHandlers:
                 continue
             labels_on_card.setdefault(str(card_id), []).append(label_name)
 
-        task_stats: dict[str, dict[str, int]] = {}
+        task_lists_by_card: dict[str, list[dict[str, Any]]] = {}
+        for task_list in task_lists:
+            card_id = task_list.get("cardId")
+            if card_id is None:
+                continue
+            task_lists_by_card.setdefault(str(card_id), []).append(task_list)
+        for bucket in task_lists_by_card.values():
+            bucket.sort(key=lambda x: x.get("position") or 0)
+
+        tasks_by_task_list: dict[str, list[dict[str, Any]]] = {}
+        orphan_tasks_by_card: dict[str, list[dict[str, Any]]] = {}
         for task in tasks:
+            task_list_id = task.get("taskListId")
             card_id = task.get("cardId")
+            if task_list_id:
+                tasks_by_task_list.setdefault(str(task_list_id), []).append(task)
+                continue
             if not card_id:
                 continue
-            key = str(card_id)
-            stat = task_stats.setdefault(key, {"total": 0, "done": 0})
-            stat["total"] += 1
-            if task.get("isCompleted"):
-                stat["done"] += 1
+            orphan_tasks_by_card.setdefault(str(card_id), []).append(task)
+        for bucket in tasks_by_task_list.values():
+            bucket.sort(key=lambda x: x.get("position") or 0)
+        for bucket in orphan_tasks_by_card.values():
+            bucket.sort(key=lambda x: x.get("position") or 0)
 
         cards_by_list: dict[str, list[dict[str, Any]]] = {}
         for card in cards:
@@ -1368,35 +1384,98 @@ class BotHandlers:
         for bucket in cards_by_list.values():
             bucket.sort(key=lambda x: x.get("position") or 0)
 
+        comments_by_card: dict[str, list[str]] = {}
+        for card in cards:
+            card_id = card.get("id")
+            if card_id is None:
+                continue
+            card_key = str(card_id)
+            try:
+                comments = await pl.get_comments_for_card(card_key)
+            except Exception:
+                comments = []
+            rows: list[str] = []
+            for row in comments:
+                data = row.get("data") or {}
+                raw = str(data.get("text") or row.get("text") or "").strip()
+                if not raw:
+                    continue
+                rows.append(" ".join(raw.split()))
+            comments_by_card[card_key] = rows
+
         lists_sorted = sorted(lists, key=lambda x: x.get("position") or 0)
         lines: list[str] = []
-        for item in lists_sorted:
+        labels_sorted = sorted(labels, key=lambda x: x.get("position") or 0)
+        label_rows = [str(label.get("name") or "").strip() for label in labels_sorted if str(label.get("name") or "").strip()]
+        if label_rows:
+            lines.append("🏷️ ЛЕЙБЛЫ ДОСКИ:")
+            for name in label_rows:
+                lines.append(f"- 🏷️ {name}")
+            lines.append("")
+
+        if not lists_sorted:
+            lines.append("📁 КОЛОНКИ:")
+            lines.append("—")
+
+        for list_index, item in enumerate(lists_sorted):
             list_id = item.get("id")
             list_name = str(item.get("name") or "Без названия")
-            lines.append(f"Колонка: {list_name}")
+            lines.append(f"📁 КОЛОНКА: {list_name}")
             current_cards = cards_by_list.get(str(list_id), [])
+            lines.append(f"📌 Карточек: {len(current_cards)}")
             if not current_cards:
-                lines.append("  (пусто)")
                 lines.append("")
-                continue
-            for card in current_cards:
+            else:
+                lines.append("")
+            for card_index, card in enumerate(current_cards):
                 card_id = str(card.get("id") or "")
                 title = str(card.get("name") or "Без названия")
-                badges: list[str] = []
-                card_label_names = labels_on_card.get(card_id, [])
-                if card_label_names:
-                    unique = ", ".join(sorted(set(card_label_names), key=str.lower))
-                    badges.append(f"[лейблы: {unique}]")
-                stats = task_stats.get(card_id)
-                if stats and stats["total"] > 0:
-                    badges.append(f"[таски: {stats['done']}/{stats['total']}]")
-                badge_part = f" {' '.join(badges)}" if badges else ""
-                lines.append(f"  • {title}{badge_part}")
+                lines.append(f"  📋 КАРТОЧКА: {title}")
                 description = str(card.get("description") or "").strip()
                 if description:
-                    compact = " ".join(description.split())
-                    lines.append(f"    Описание: {compact}")
-            lines.append("")
+                    lines.append("  📝 Описание:")
+                    for raw_line in description.splitlines():
+                        clean_line = str(raw_line).strip()
+                        if clean_line:
+                            lines.append(f"  {clean_line}")
+
+                card_label_names = labels_on_card.get(card_id, [])
+                if card_label_names:
+                    unique_labels = ", ".join(sorted(set(card_label_names), key=str.lower))
+                    lines.append(f"  🏷️ Лейблы: {unique_labels}")
+
+                card_task_lists = task_lists_by_card.get(card_id, [])
+                if card_task_lists:
+                    for task_list in card_task_lists:
+                        task_list_id = task_list.get("id")
+                        task_items = tasks_by_task_list.get(str(task_list_id), []) if task_list_id is not None else []
+                        if task_items:
+                            task_list_name = str(task_list.get("name") or "Без названия")
+                            lines.append(f"  🗂️ ЧЕК-ЛИСТ: {task_list_name}")
+                            for task in task_items:
+                                mark = "✅" if task.get("isCompleted") else "☐"
+                                task_name = str(task.get("name") or "Без названия")
+                                lines.append(f"  - {mark} {task_name}")
+                else:
+                    orphan_tasks = orphan_tasks_by_card.get(card_id, [])
+                    if orphan_tasks:
+                        lines.append("  🗂️ ЧЕК-ЛИСТ: Без названия")
+                        for task in orphan_tasks:
+                            mark = "✅" if task.get("isCompleted") else "☐"
+                            task_name = str(task.get("name") or "Без названия")
+                            lines.append(f"  - {mark} {task_name}")
+
+                comments_rows = comments_by_card.get(card_id, [])
+                if comments_rows:
+                    lines.append("  💬 КОММЕНТАРИИ:")
+                    for text in comments_rows:
+                        lines.append(f"  - {text}")
+
+                if card_index < len(current_cards) - 1:
+                    lines.append("")
+
+            if list_index < len(lists_sorted) - 1:
+                lines.extend(["", "────────────────────────────────", ""])
 
         board_snapshot = "\n".join(lines).strip() or "Доска пуста."
         labels_list = ", ".join(
@@ -1463,6 +1542,7 @@ class BotHandlers:
         outcome: ActionOutcome,
         mode: str,
         source_is_dm: bool,
+        preface_text: str | None = None,
     ) -> None:
         """Уведомление темы, ответ пользователю, зеркало в ЛС, история general."""
         if not outcome.success:
@@ -1479,6 +1559,9 @@ class BotHandlers:
         notify_status = await self._notify_card_topic(update, context, state, outcome)
         self._state_store.set(user_id, state)
         final_reply = self._build_executor_report(state, outcome, notify_status)
+        preface = str(preface_text or "").strip()
+        if preface:
+            final_reply = f"{preface}\n\n{final_reply}"
 
         if (
             outcome.action == "create_card"
@@ -1575,123 +1658,160 @@ class BotHandlers:
             "card_context": self._build_card_context_text(state),
             "card_title": str(state.get("last_card_title") or ""),
         }
-        try:
-            snapshot, labels_list, lists_list = await self._build_general_snapshot(state)
-            llm_context["board_snapshot"] = snapshot
-            llm_context["labels_list"] = labels_list
-            llm_context["lists"] = lists_list
-            if mode == "card_context":
-                current_card_id = str(state.get("current_card_id") or state.get("last_card_id") or "").strip()
-                if current_card_id:
-                    llm_context["card_snapshot"] = await self._build_card_snapshot_text(current_card_id, state)
-                else:
-                    llm_context["card_snapshot"] = "Карточка не выбрана."
-        except Exception:
-            logger.exception("Failed to build board context")
-            message = (
-                "Ошибка на этапе подготовки данных доски (Planka -> контекст для LLM). "
-                "Это не ошибка LLM. Попробуйте повторить запрос."
-            )
-            await update.message.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
-            return
+        pipeline_trace = new_pipeline_trace(
+            user_id=user_id,
+            user_text=user_text,
+            source_is_dm=source_is_dm,
+            chat_id=source_chat_id if not source_is_dm else None,
+        )
+        pipeline_trace.mode = mode
+        pipeline_trace.add("00_enter_llm_path", True, f"mode={mode}")
+        llm_context["pipeline_trace"] = pipeline_trace
 
         try:
-            parsed = await self._nlp.parse(user_text, llm_context=llm_context)
-        except RuntimeError as exc:
-            logger.exception("NLP parse failed")
-            err_text = str(exc)
-            if "LLM_PLAIN_TEXT_RESPONSE:" in err_text:
+            try:
+                snapshot, _, lists_list = await self._build_general_snapshot(state)
+                llm_context["board_snapshot"] = snapshot
+                llm_context["lists"] = lists_list
+                if mode == "card_context":
+                    current_card_id = str(state.get("current_card_id") or state.get("last_card_id") or "").strip()
+                    if current_card_id:
+                        llm_context["card_snapshot"] = await self._build_card_snapshot_text(current_card_id, state)
+                    else:
+                        llm_context["card_snapshot"] = "Карточка не выбрана."
+            except Exception as exc:
+                logger.exception("Failed to build board context")
+                pipeline_trace.add("01_planka_board_context", False, repr(exc))
+                pipeline_trace.set_error("Подготовка снимка доски для LLM")
                 message = (
-                    "Ошибка на этапе LLM: модель вернула обычный текст вместо служебного формата. "
-                    "Исполнитель не запускался. Попробуйте повторить запрос или разбить его на 2-3 более коротких шага."
+                    "Ошибка на этапе подготовки данных доски (Planka -> контекст для LLM). "
+                    "Это не ошибка LLM. Попробуйте повторить запрос."
                 )
-            elif "LLM_TOOL_CALLS_REQUIRED_BUT_GOT_TEXT" in err_text:
-                message = (
-                    "Ошибка на этапе LLM: модель не вернула обязательный tool call и прислала обычный текст. "
-                    "Команда не выполнялась. Повторите запрос."
-                )
-            else:
+                await update.message.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
+                return
+
+            pipeline_trace.add(
+                "01_planka_board_context",
+                True,
+                f"snapshot_chars={len(snapshot)} lists_chars={len(lists_list)}",
+            )
+
+            try:
+                parsed = await self._nlp.parse(user_text, llm_context=llm_context)
+            except RuntimeError as exc:
+                logger.exception("NLP parse failed")
+                pipeline_trace.add("02_llm_yandex_and_parse", False, str(exc))
+                pipeline_trace.set_error(str(exc))
                 message = (
                     "Ошибка на этапе LLM: не удалось получить или разобрать ответ модели. "
                     "Исполнитель еще не запускался."
                 )
-            await update.message.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
-            if mode == "general":
-                self._append_history(state, update, source_is_dm, "user", user_text)
-                self._append_history(state, update, source_is_dm, "assistant", message)
-                self._state_store.set(user_id, state)
-            return
+                await update.message.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
+                if mode == "general":
+                    self._append_history(state, update, source_is_dm, "user", user_text)
+                    self._append_history(state, update, source_is_dm, "assistant", message)
+                    self._state_store.set(user_id, state)
+                return
 
-        if self._is_in_saved_card_topic(update, state) and self._blocked_label_board_admin_in_card_topic(
-            parsed.command
-        ):
-            block_text = (
-                "Переименование и удаление лейблов доски делаются в общем чате (general). "
-                "В теме карточки можно создать новый лейбл, назначить лейблы этой карте, "
-                "спросить список колонок и лейблов и редактировать саму карточку."
+            pipeline_trace.add(
+                "03_command_from_parse",
+                True,
+                f"provider={parsed.provider} action={parsed.command.action}",
             )
-            await update.message.reply_text(
-                block_text, reply_markup=self._reply_markup_for_chat(update, state)
-            )
-            return
-        if self._is_in_saved_card_topic(update, state):
-            tries_other = await self._targets_other_card_in_card_topic(parsed.command, state)
-            if tries_other:
-                current_title = str(state.get("last_card_title") or "").strip()
+
+            if self._is_in_saved_card_topic(update, state) and self._blocked_label_board_admin_in_card_topic(
+                parsed.command
+            ):
+                pipeline_trace.add("04_policy_card_topic", False, "blocked label admin action in card topic")
+                block_text = (
+                    "Переименование и удаление лейблов доски делаются в общем чате (general). "
+                    "В теме карточки можно создать новый лейбл, назначить лейблы этой карте, "
+                    "спросить список колонок и лейблов и редактировать саму карточку."
+                )
                 await update.message.reply_text(
-                    self._other_card_topic_refusal_message(current_title),
-                    reply_markup=self._reply_markup_for_chat(update, state),
+                    block_text, reply_markup=self._reply_markup_for_chat(update, state)
                 )
                 return
+            if self._is_in_saved_card_topic(update, state):
+                tries_other = await self._targets_other_card_in_card_topic(parsed.command, state)
+                if tries_other:
+                    pipeline_trace.add("04_policy_card_topic", False, "command targets another card")
+                    current_title = str(state.get("last_card_title") or "").strip()
+                    await update.message.reply_text(
+                        self._other_card_topic_refusal_message(current_title),
+                        reply_markup=self._reply_markup_for_chat(update, state),
+                    )
+                    return
 
-        if parsed.command.action == "show_card":
-            handled = await self._process_show_card_action(
-                update=update,
-                context=context,
-                state=state,
-                command=parsed.command,
-                source_is_dm=source_is_dm,
+            if parsed.command.action == "show_card":
+                handled = await self._process_show_card_action(
+                    update=update,
+                    context=context,
+                    state=state,
+                    command=parsed.command,
+                    source_is_dm=source_is_dm,
+                )
+                if handled:
+                    pipeline_trace.add("05_show_card_handled", True, "dedicated handler finished")
+                    self._state_store.set(user_id, state)
+                    return
+
+            decision = self._dialog.process(parsed.command)
+            pipeline_trace.add(
+                "06_dialog",
+                True,
+                f"can_execute={decision.can_execute} pending_confirmation={decision.pending_confirmation}",
             )
-            if handled:
-                self._state_store.set(user_id, state)
+            if not decision.can_execute:
+                if decision.pending_confirmation:
+                    state["awaiting_confirmation"] = True
+                    state["pending_command"] = parsed.command.model_dump()
+                    self._state_store.set(user_id, state)
+                    reply_markup = self._confirmation_inline_keyboard()
+                else:
+                    reply_markup = self._reply_markup_for_chat(update, state)
+                await update.message.reply_text(
+                    decision.response_text, reply_markup=reply_markup
+                )
+                if mode == "general":
+                    self._append_history(state, update, source_is_dm, "user", user_text)
+                    self._append_history(state, update, source_is_dm, "assistant", decision.response_text)
+                    self._state_store.set(user_id, state)
+                pipeline_trace.set_outcome("Остановка на диалоге: без исполнителя Planka")
                 return
 
-        decision = self._dialog.process(parsed.command)
-        if not decision.can_execute:
-            if decision.pending_confirmation:
-                state["awaiting_confirmation"] = True
-                state["pending_command"] = parsed.command.model_dump()
-                self._state_store.set(user_id, state)
-                reply_markup: ReplyKeyboardMarkup | ReplyKeyboardRemove | InlineKeyboardMarkup = (
-                    self._confirmation_inline_keyboard()
+            try:
+                self._set_runtime_mode(state, mode)
+                pipeline_trace.add("07_executor_start", True, f"action={parsed.command.action}")
+                outcome = await self._executor.execute(parsed.command, state)
+            except Exception as exc:
+                logger.exception("Executor failed")
+                pipeline_trace.add("07_executor", False, repr(exc))
+                pipeline_trace.set_error("Исполнитель Planka")
+                message = (
+                    "Ошибка на этапе исполнения команды в Planka. "
+                    "LLM ответ сформировала, но исполнитель не смог завершить действие."
                 )
-            else:
-                reply_markup = self._reply_markup_for_chat(update, state)
-            await update.message.reply_text(
-                decision.response_text, reply_markup=reply_markup
-            )
-            if mode == "general":
-                self._append_history(state, update, source_is_dm, "user", user_text)
-                self._append_history(state, update, source_is_dm, "assistant", decision.response_text)
-                self._state_store.set(user_id, state)
-            return
+                await update.message.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
+                if mode == "general":
+                    self._append_history(state, update, source_is_dm, "user", user_text)
+                    self._append_history(state, update, source_is_dm, "assistant", message)
+                    self._state_store.set(user_id, state)
+                return
 
-        try:
-            self._set_runtime_mode(state, mode)
-            outcome = await self._executor.execute(parsed.command, state)
-        except Exception:
-            logger.exception("Executor failed")
-            message = (
-                "Ошибка на этапе исполнения команды в Planka. "
-                "LLM ответ сформировала, но исполнитель не смог завершить действие."
-            )
-            await update.message.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
-            if mode == "general":
-                self._append_history(state, update, source_is_dm, "user", user_text)
-                self._append_history(state, update, source_is_dm, "assistant", message)
-                self._state_store.set(user_id, state)
-            return
+            pipeline_trace.add("07_executor", True, getattr(outcome, "text", "")[:200] or "ok")
+            pipeline_trace.set_outcome("Успех: ответ пользователю через present_outcome")
 
-        await self._present_outcome_after_execute(
-            update, context, state, user_id, user_text, outcome, mode, source_is_dm
-        )
+            await self._present_outcome_after_execute(
+                update,
+                context,
+                state,
+                user_id,
+                user_text,
+                outcome,
+                mode,
+                source_is_dm,
+                preface_text=parsed.command.llm_reply,
+            )
+        finally:
+            pipeline_trace.write_file()

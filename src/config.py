@@ -1,8 +1,11 @@
+import logging
 import os
 from pathlib import Path
 from dataclasses import dataclass
 
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 
 load_dotenv()
@@ -37,6 +40,7 @@ class Settings:
     llm_general_prompt_path: str
     llm_general_tools_path: str
     llm_card_prompt_path: str
+    llm_snapshot_structure_prompt_path: str
     app_log_level: str
     state_db_path: str
     http_timeout_seconds: float
@@ -63,7 +67,7 @@ def load_settings() -> Settings:
         nlp_fallback_enabled=_to_bool(os.getenv("NLP_FALLBACK_ENABLED", "true"), True),
         yandex_gpt_api_url=os.getenv(
             "YANDEX_GPT_API_URL",
-            "https://llm.api.cloud.yandex.net/foundationModels/v1/completion",
+            "https://llm.api.cloud.yandex.net/v1/chat/completions",
         ),
         yandex_gpt_folder_id=os.getenv("YANDEX_GPT_FOLDER_ID", ""),
         yandex_gpt_api_key=os.getenv("YANDEX_GPT_API_KEY", ""),
@@ -71,6 +75,10 @@ def load_settings() -> Settings:
         llm_general_prompt_path=os.getenv("LLM_GENERAL_PROMPT_PATH", "prompts/system_prompt_general_tools.md"),
         llm_general_tools_path=os.getenv("LLM_GENERAL_TOOLS_PATH", "prompts/tools_general.json"),
         llm_card_prompt_path=os.getenv("LLM_CARD_PROMPT_PATH", "prompts/system_prompt_card_context.md"),
+        llm_snapshot_structure_prompt_path=os.getenv(
+            "LLM_SNAPSHOT_STRUCTURE_PROMPT_PATH",
+            "prompts/system_prompt_board_snapshot_structure.md",
+        ),
         app_log_level=os.getenv("APP_LOG_LEVEL", "INFO"),
         state_db_path=os.getenv("STATE_DB_PATH", "/app/data/state.db"),
         http_timeout_seconds=float(os.getenv("HTTP_TIMEOUT_SECONDS", "20")),
@@ -104,5 +112,15 @@ def validate_settings(settings: Settings) -> None:
             missing.append("LLM_GENERAL_TOOLS_PATH(file not found)")
         if not Path(settings.llm_card_prompt_path).exists():
             missing.append("LLM_CARD_PROMPT_PATH(file not found)")
+        if not Path(settings.llm_snapshot_structure_prompt_path).exists():
+            missing.append("LLM_SNAPSHOT_STRUCTURE_PROMPT_PATH(file not found)")
+        url = (settings.yandex_gpt_api_url or "").strip()
+        if url and "chat/completions" not in url:
+            logger.warning(
+                "YANDEX_GPT_API_URL не похож на OpenAI-совместимый chat/completions "
+                "(в URL нет «chat/completions»). Запросы с полями messages/tools в формате OpenAI "
+                "на эндпоинт foundationModels/.../completion часто дают HTTP 400. "
+                "Рекомендуется: https://llm.api.cloud.yandex.net/v1/chat/completions"
+            )
     if missing:
         raise ValueError("Missing required settings: " + ", ".join(missing))

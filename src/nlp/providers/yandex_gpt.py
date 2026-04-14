@@ -14,6 +14,40 @@ from src.nlp.contracts import ParsedCommand
 logger = logging.getLogger(__name__)
 
 
+def _default_llm_debug_dir() -> Path:
+    """Каталог логов рядом с проектом, не зависит от текущей рабочей директории процесса."""
+    return Path(__file__).resolve().parent.parent.parent.parent / "debug_logs" / "llm_requests"
+
+
+def _empty_response_summary() -> dict[str, Any]:
+    return {
+        "choices_count": 0,
+        "finish_reason": "",
+        "message_content_preview": "",
+        "tool_calls_count": 0,
+        "tool_call_names": [],
+        "usage": None,
+        "note": "",
+    }
+
+
+def _format_llm_transport_error(exc: BaseException) -> str:
+    """Текст для лога: сеть, HTTP-код, фрагмент тела ответа при ошибке."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        parts = [f"HTTP {exc.response.status_code}", str(exc.request.url)]
+        try:
+            body = exc.response.text
+            if body:
+                snippet = body.strip()[:1200]
+                parts.append(f"body: {snippet}")
+        except Exception:
+            pass
+        return " | ".join(parts)
+    if isinstance(exc, httpx.RequestError):
+        return f"{type(exc).__name__}: {exc}"
+    return f"{type(exc).__name__}: {exc}"
+
+
 class YandexGptProvider:
     name = "yandex"
 
@@ -22,9 +56,11 @@ class YandexGptProvider:
         self._general_prompt_path = Path(settings.llm_general_prompt_path)
         self._general_tools_path = Path(settings.llm_general_tools_path)
         self._card_prompt_path = Path(settings.llm_card_prompt_path)
-        self._debug_dir = Path("debug_logs/llm_requests")
+        self._snapshot_structure_prompt_path = Path(settings.llm_snapshot_structure_prompt_path)
+        self._debug_dir = _default_llm_debug_dir()
         self._debug_dir.mkdir(parents=True, exist_ok=True)
         self._general_tools = self._load_general_tools()
+        self._snapshot_structure_prompt = self._load_snapshot_structure_prompt()
         self._headers = {
             "Authorization": f"Api-Key {settings.yandex_gpt_api_key}",
             "x-folder-id": settings.yandex_gpt_folder_id,
@@ -43,66 +79,121 @@ class YandexGptProvider:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Tools file is not valid JSON: {self._general_tools_path}") from exc
-        if isinstance(parsed, dict):
-            if isinstance(parsed.get("tools"), list):
-                return [item for item in parsed["tools"] if isinstance(item, dict)]
+
+        tools_raw: list[dict[str, Any]]
+        if isinstance(parsed, dict) and isinstance(parsed.get("tools"), list):
+            tools_raw = [item for item in parsed["tools"] if isinstance(item, dict)]
+        elif isinstance(parsed, list):
+            tools_raw = [item for item in parsed if isinstance(item, dict)]
+        else:
             raise ValueError(f"Tools file has invalid format: {self._general_tools_path}")
-        if isinstance(parsed, list):
-            return [item for item in parsed if isinstance(item, dict)]
-        raise ValueError(f"Tools file has invalid format: {self._general_tools_path}")
+
+        tools_out: list[dict[str, Any]] = []
+        for item in tools_raw:
+            # Поддержка двух форматов: {"type":"function","function":...} и {"function":...}.
+            if item.get("type") == "function" and isinstance(item.get("function"), dict):
+                tools_out.append(item)
+                continue
+            fn = item.get("function")
+            if isinstance(fn, dict):
+                tools_out.append({"type": "function", "function": fn})
+        if not tools_out:
+            raise ValueError(f"No valid tools after parsing: {self._general_tools_path}")
+        for i, t in enumerate(tools_out):
+            if not isinstance(t, dict) or t.get("type") != "function" or not isinstance(t.get("function"), dict):
+                raise ValueError(f"Invalid tool entry at index {i}: must be object with type=function and function object")
+        return tools_out
+
+    def _load_snapshot_structure_prompt(self) -> str:
+        try:
+            return self._snapshot_structure_prompt_path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise ValueError(f"Snapshot structure prompt file not found: {self._snapshot_structure_prompt_path}") from exc
+        except OSError as exc:
+            raise ValueError(f"Failed to read snapshot structure prompt file: {self._snapshot_structure_prompt_path}") from exc
 
     async def parse(self, text: str, llm_context: dict[str, Any] | None = None) -> ParsedCommand:
         context = llm_context or {}
-        prompt_mode = str(context.get("mode") or "general")
-        system_prompt = self._build_system_prompt(prompt_mode, context)
+        ptr = context.get("pipeline_trace")
+        mode = str(context.get("mode") or "general")
+        system_prompt, prompt_meta = self._build_system_prompt_with_meta(mode, context)
         history_messages = _build_history_messages(context.get("history"))
-        payload = self._build_payload(
-            system_prompt=system_prompt,
-            history_messages=history_messages,
-            user_text=text,
-        )
-        use_tool_calls_protocol = prompt_mode in {"general", "card_context"}
-        if use_tool_calls_protocol:
-            payload["tools"] = self._general_tools
-            payload["tool_choice"] = "required"
-        logger.info("LLM_REQUEST_PAYLOAD=%s", json.dumps(payload, ensure_ascii=False))
-        data = await self._call_llm(payload)
-        primary_text = _extract_text_from_response(data)
+        payload = self._build_payload(system_prompt=system_prompt, history_messages=history_messages, user_text=text)
 
-        if use_tool_calls_protocol:
-            command = _extract_command_from_tool_response(data, raw_text=text)
-            # Переходная совместимость для старых карточных ответов в JSON-тексте.
-            if (
-                prompt_mode == "card_context"
-                and command.action == "unknown"
-                and not command.operations
-                and primary_text.strip().startswith("{")
-            ):
-                try:
-                    command = _extract_command_from_text(primary_text, text)
-                except Exception:
-                    pass
+        logger.info("LLM_REQUEST_PAYLOAD=%s", json.dumps(payload, ensure_ascii=False))
+
+        request_summary = _build_request_summary(
+            endpoint=self._settings.yandex_gpt_api_url,
+            mode=mode,
+            payload=payload,
+            context=context,
+            prompt_meta=prompt_meta,
+            tools_path=self._general_tools_path,
+        )
+
+        if ptr is not None and hasattr(ptr, "add"):
+            msgs = payload.get("messages")
+            nmsg = len(msgs) if isinstance(msgs, list) else 0
+            ptr.add(
+                "02a_llm_payload_ready",
+                True,
+                f"messages={nmsg} tools_count={len(self._general_tools)} endpoint_set=yes",
+            )
+
+        try:
+            response_data = await self._call_llm(payload)
+        except Exception as exc:
+            transport_err = _format_llm_transport_error(exc)
+            if ptr is not None and hasattr(ptr, "add"):
+                ptr.add("02b_yandex_http", False, f"нет ответа или ошибка сети/HTTP: {transport_err}")
+            rs = _empty_response_summary()
+            rs["note"] = "Ответ от API не получен (ошибка до разбора JSON тела)."
             _write_debug_trace(
                 debug_dir=self._debug_dir,
-                mode=prompt_mode,
-                request_parts=_collect_request_parts(payload, context),
-                request_user_text=text,
-                response_raw=data,
-                response_text=primary_text,
-                repaired_response_text="",
+                request_summary=request_summary,
+                response_summary=rs,
+                routing_summary={
+                    "parse_error": transport_err,
+                    "text_source": "transport_failure",
+                },
+                request_payload=payload,
             )
-            return command
+            raise
 
-        command = _extract_command_from_text(primary_text, text)
+        if ptr is not None and hasattr(ptr, "add"):
+            ptr.add("02b_yandex_http", True, "ответ от Yandex получен (HTTP OK, тело JSON)")
+        top_keys = list(response_data.keys())[:12] if isinstance(response_data, dict) else []
+        if ptr is not None and hasattr(ptr, "add"):
+            ptr.add("02c_yandex_response_received", True, f"json_top_keys={top_keys}")
+
+        response_summary = _build_response_summary(response_data)
+        try:
+            command, routing = _extract_command_from_openai_response(response_data, raw_text=text)
+        except Exception as exc:
+            if ptr is not None and hasattr(ptr, "add"):
+                ptr.add("02d_parse_llm_response", False, str(exc))
+            _write_debug_trace(
+                debug_dir=self._debug_dir,
+                request_summary=request_summary,
+                response_summary=response_summary,
+                routing_summary={"parse_error": str(exc)},
+                request_payload=payload,
+            )
+            raise
+
+        if ptr is not None and hasattr(ptr, "add"):
+            ptr.add(
+                "02d_parse_llm_response",
+                True,
+                f"routing={routing.get('text_source', '')} actions={routing.get('actions_count', 0)}",
+            )
 
         _write_debug_trace(
             debug_dir=self._debug_dir,
-            mode=prompt_mode,
-            request_parts=_collect_request_parts(payload, context),
-            request_user_text=text,
-            response_raw=data,
-            response_text=primary_text,
-            repaired_response_text="",
+            request_summary=request_summary,
+            response_summary=response_summary,
+            routing_summary=routing,
+            request_payload=payload,
         )
         return command
 
@@ -114,14 +205,18 @@ class YandexGptProvider:
         user_text: str,
         extra_system_notice: str = "",
     ) -> dict[str, Any]:
-        messages: list[dict[str, str]] = [{"role": "system", "text": system_prompt}, *history_messages]
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}, *history_messages]
         if extra_system_notice.strip():
-            messages.append({"role": "system", "text": extra_system_notice.strip()})
-        messages.append({"role": "user", "text": user_text})
+            messages.append({"role": "system", "content": extra_system_notice.strip()})
+        messages.append({"role": "user", "content": user_text})
         return {
-            "modelUri": self._settings.yandex_gpt_model_uri,
-            "completionOptions": {"stream": False, "temperature": 0.1, "maxTokens": 2000},
+            "model": self._settings.yandex_gpt_model_uri,
             "messages": messages,
+            "tools": self._general_tools,
+            "tool_choice": "auto",
+            "temperature": 0.1,
+            "max_tokens": 2000,
+            "stream": False,
         }
 
     async def _call_llm(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -136,7 +231,7 @@ class YandexGptProvider:
         logger.info("LLM_RAW_RESPONSE=%s", json.dumps(data, ensure_ascii=False))
         return data
 
-    def _build_system_prompt(self, mode: str, context: dict[str, Any]) -> str:
+    def _build_system_prompt_with_meta(self, mode: str, context: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         prompt_path = self._card_prompt_path if mode == "card_context" else self._general_prompt_path
         try:
             template = prompt_path.read_text(encoding="utf-8")
@@ -147,15 +242,63 @@ class YandexGptProvider:
 
         placeholders = {
             "board_snapshot": str(context.get("board_snapshot") or ""),
-            "labels_list": str(context.get("labels_list") or "—"),
             "card_context": str(context.get("card_context") or "Контекст карточки не передан."),
             "card_title": str(context.get("card_title") or ""),
             "card_snapshot": str(context.get("card_snapshot") or ""),
             "lists": str(context.get("lists") or "—"),
         }
+        keys_in_template = _unique_placeholder_keys_in_template(template)
+        mode_log = "card" if mode == "card_context" else "general"
+        prompt_meta: dict[str, Any] = {
+            "mode_log": mode_log,
+            "mode_internal": mode,
+            "system_prompt_file": str(prompt_path.as_posix()),
+            "snapshot_structure_prompt_file": str(self._snapshot_structure_prompt_path.as_posix()),
+            "template_placeholder_keys": keys_in_template,
+            "substitution_details": [],
+        }
+        for key in keys_in_template:
+            raw = placeholders.get(key, "")
+            subst = str(raw)
+            prompt_meta["substitution_details"].append(
+                {
+                    "key": key,
+                    "in_template": True,
+                    "chars_after_subst": len(subst),
+                    "empty": len(subst.strip()) == 0,
+                }
+            )
+        keys_in_template_set = set(keys_in_template)
+        prompt_meta["context_fields_not_in_prompt_template"] = [
+            {"key": k, "chars": len(str(placeholders.get(k, "")))}
+            for k in placeholders
+            if k not in keys_in_template_set
+        ]
         for key, value in placeholders.items():
-            template = template.replace(f"{{{key}}}", value)
-        return template
+            template = template.replace(f"{{{key}}}", str(value))
+        addon = str(self._snapshot_structure_prompt or "").strip()
+        if addon:
+            template = (
+                f"{template.rstrip()}\n\n"
+                "ДОПОЛНИТЕЛЬНАЯ ИНСТРУКЦИЯ ПО СТРУКТУРЕ СНИМКА ДОСКИ:\n"
+                f"{addon}\n"
+            )
+            prompt_meta["snapshot_structure_prompt_chars"] = len(addon)
+        else:
+            prompt_meta["snapshot_structure_prompt_chars"] = 0
+        prompt_meta["system_prompt_chars"] = len(template)
+        return template, prompt_meta
+
+
+def _unique_placeholder_keys_in_template(template: str) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in re.finditer(r"\{([a-z_]+)\}", template):
+        key = m.group(1)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
 
 
 def _build_history_messages(raw_history: Any) -> list[dict[str, str]]:
@@ -171,137 +314,266 @@ def _build_history_messages(raw_history: Any) -> list[dict[str, str]]:
         text = str(row.get("text") or "").strip()
         if not text:
             continue
-        output.append({"role": role, "text": text})
+        output.append({"role": role, "content": text})
     return output
 
 
-def _collect_request_parts(payload: dict[str, Any], context: dict[str, Any]) -> list[str]:
-    parts = ["system_prompt", "user_message"]
-    if isinstance(payload.get("tools"), list) and payload.get("tools"):
-        parts.append("tools")
+_PLACEHOLDER_RU = {
+    "board_snapshot": "снимок доски",
+    "card_context": "контекст карточки (строка)",
+    "card_title": "название карточки",
+    "card_snapshot": "снимок одной карточки",
+    "lists": "списки колонок",
+}
+
+
+def _compose_request_parts_lines(
+    *,
+    prompt_meta: dict[str, Any],
+    tools_path: Path,
+    payload: dict[str, Any],
+) -> list[str]:
     messages = payload.get("messages")
-    if isinstance(messages, list):
-        has_history = any(isinstance(item, dict) and item.get("role") in {"user", "assistant"} for item in messages[:-1])
-        if has_history:
-            parts.append("dialog_history")
-    if context.get("board_snapshot"):
-        parts.append("board_snapshot")
-    if context.get("labels_list"):
-        parts.append("labels_list")
-    if context.get("card_context"):
-        parts.append("card_context")
-    return parts
+    history_count = 0
+    if isinstance(messages, list) and len(messages) > 2:
+        history_count = len(messages) - 2
+    tools_present = bool(payload.get("tools"))
+    lines: list[str] = []
+    sp_file = str(prompt_meta.get("system_prompt_file") or "(unknown)")
+    lines.append(f"- system_prompt_file: {sp_file} — основной текст системной инструкции из этого файла")
+    snapshot_file = str(prompt_meta.get("snapshot_structure_prompt_file") or "(unknown)")
+    snapshot_chars = int(prompt_meta.get("snapshot_structure_prompt_chars") or 0)
+    lines.append(
+        f"- snapshot_structure_prompt_file: {snapshot_file} — доп. инструкция по структуре снимка, {snapshot_chars} симв."
+    )
+    tmpl_keys = prompt_meta.get("template_placeholder_keys") or []
+    details = prompt_meta.get("substitution_details") or []
+    if tmpl_keys:
+        lines.append("- placeholders_in_system_prompt: в файле промпта есть {…}, ниже что подставлено в итоговый текст:")
+        for d in details:
+            key = str(d.get("key") or "")
+            ru = _PLACEHOLDER_RU.get(key, key)
+            n = int(d.get("chars_after_subst") or 0)
+            empty = bool(d.get("empty"))
+            if empty:
+                lines.append(f"  - {key} ({ru}): подставлено пустое значение")
+            else:
+                lines.append(f"  - {key} ({ru}): подставлено, {n} симв.")
+    else:
+        lines.append(
+            "- placeholders_in_system_prompt: в файле нет плейсхолдеров вида {board_snapshot} — данные доски/карты в системный текст не подмешиваются из шаблона"
+        )
+    not_in_tmpl = prompt_meta.get("context_fields_not_in_prompt_template") or []
+    if not_in_tmpl:
+        lines.append(
+            "- context_not_embedded_in_system_prompt: эти поля есть в контексте бота, но в шаблоне промпта их нет — в системный текст не попадают:"
+        )
+        for row in not_in_tmpl:
+            k = str(row.get("key") or "")
+            ru = _PLACEHOLDER_RU.get(k, k)
+            n = int(row.get("chars") or 0)
+            lines.append(f"  - {k} ({ru}): {n} симв. в контексте")
+    lines.append(
+        f"- tools_file: {tools_path.as_posix()} — описание функций (tools) для API; "
+        f"{'передано' if tools_present else 'не передано'}"
+    )
+    if history_count:
+        lines.append(
+            f"- dialog_history: {history_count} сообщ. (роли user/assistant между системным промптом и текущей репликой)"
+        )
+    else:
+        lines.append("- dialog_history: нет (только системный промпт и текущая реплика пользователя)")
+    lines.append("- user_message: последнее сообщение role=user в запросе (текущая реплика)")
+    return lines
 
 
-def _extract_text_from_response(response_data: dict[str, Any]) -> str:
-    if "result" not in response_data:
-        return ""
-    alternatives = response_data.get("result", {}).get("alternatives", [])
-    if not alternatives:
-        return ""
-    return str(alternatives[0].get("message", {}).get("text", ""))
+def _build_request_summary(
+    *,
+    endpoint: str,
+    mode: str,
+    payload: dict[str, Any],
+    context: dict[str, Any],
+    prompt_meta: dict[str, Any],
+    tools_path: Path,
+) -> dict[str, Any]:
+    messages = payload.get("messages")
+    has_history = False
+    if isinstance(messages, list) and len(messages) > 2:
+        has_history = any(
+            isinstance(item, dict) and item.get("role") in {"user", "assistant"} for item in messages[1:-1]
+        )
+    mode_log = str(prompt_meta.get("mode_log") or ("card" if mode == "card_context" else "general"))
+    request_parts_lines = _compose_request_parts_lines(
+        prompt_meta=prompt_meta,
+        tools_path=tools_path,
+        payload=payload,
+    )
+    return {
+        "endpoint": endpoint,
+        "mode": mode,
+        "mode_log": mode_log,
+        "request_parts_lines": request_parts_lines,
+        "model": payload.get("model"),
+        "params": {
+            "temperature": payload.get("temperature"),
+            "max_tokens": payload.get("max_tokens"),
+            "tool_choice": payload.get("tool_choice"),
+            "stream": payload.get("stream"),
+        },
+        "parts_sent": {
+            "system": True,
+            "history": has_history,
+            "user": True,
+            "tools": bool(payload.get("tools")),
+            "board_snapshot": bool(context.get("board_snapshot")),
+            "card_context": bool(context.get("card_context")),
+        },
+        "messages_count": len(messages) if isinstance(messages, list) else 0,
+        "system_prompt_chars": prompt_meta.get("system_prompt_chars"),
+    }
 
 
-def _extract_command_from_tool_response(response_data: dict[str, Any], raw_text: str) -> ParsedCommand:
-    alternatives = response_data.get("result", {}).get("alternatives", [])
-    if not isinstance(alternatives, list) or not alternatives:
-        raise ValueError("Yandex GPT returned empty alternatives")
-    alternative = alternatives[0] if isinstance(alternatives[0], dict) else {}
-    status = str(alternative.get("status") or "")
-    message = alternative.get("message")
+def _build_response_summary(response_data: dict[str, Any]) -> dict[str, Any]:
+    choices = response_data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return {
+            "choices_count": 0,
+            "finish_reason": "",
+            "message_content_preview": "",
+            "tool_calls_count": 0,
+            "tool_call_names": [],
+            "usage": response_data.get("usage"),
+        }
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    content = str(message.get("content") or "").strip()
+    tool_calls = message.get("tool_calls")
+    tool_calls_list = tool_calls if isinstance(tool_calls, list) else []
+    names: list[str] = []
+    for item in tool_calls_list:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        if isinstance(fn, dict):
+            name = str(fn.get("name") or "").strip()
+            if name:
+                names.append(name)
+    return {
+        "choices_count": len(choices),
+        "finish_reason": str(first.get("finish_reason") or ""),
+        "message_content_preview": _preview(content),
+        "tool_calls_count": len(tool_calls_list),
+        "tool_call_names": names,
+        "usage": response_data.get("usage"),
+    }
+
+
+def _extract_command_from_openai_response(
+    response_data: dict[str, Any], raw_text: str
+) -> tuple[ParsedCommand, dict[str, Any]]:
+    choices = response_data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("OpenAI response has no choices")
+
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message")
     if not isinstance(message, dict):
-        message = {}
+        raise ValueError("OpenAI response has no message in first choice")
 
-    if status == "ALTERNATIVE_STATUS_TOOL_CALLS":
-        tool_list = message.get("toolCallList")
-        tool_calls = []
-        if isinstance(tool_list, dict) and isinstance(tool_list.get("toolCalls"), list):
-            tool_calls = [row for row in tool_list["toolCalls"] if isinstance(row, dict)]
-        return _build_command_from_tool_calls(tool_calls, raw_text=raw_text)
+    content_text = str(message.get("content") or "").strip()
+    raw_tool_calls = message.get("tool_calls")
+    tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) else []
 
-    if status == "ALTERNATIVE_STATUS_FINAL":
-        text = str(message.get("text") or "").strip()
-        if text:
-            logger.warning("LLM returned text instead of tool calls: %s", text[:400])
-        # Жестко держим единый контракт: когда tools переданы, ответ должен быть через tool calls.
-        raise ValueError("LLM_TOOL_CALLS_REQUIRED_BUT_GOT_TEXT")
-
-    text = str(message.get("text") or "").strip()
-    if text:
-        safe = text
-        return ParsedCommand(
-            action="unknown",
-            hint=safe,
-            llm_reply=safe,
-            raw_text=raw_text,
-        )
-    raise ValueError(f"Unsupported Yandex GPT response status: {status or 'unknown'}")
-
-
-def _build_command_from_tool_calls(tool_calls: list[dict[str, Any]], raw_text: str) -> ParsedCommand:
-    if not tool_calls:
-        return ParsedCommand(
-            action="unknown",
-            hint="Нужны уточнения по запросу.",
-            raw_text=raw_text,
-        )
-
+    ask_user_text: str | None = None
+    reply_text: str | None = None
     operations: list[dict[str, Any]] = []
-    confirmation_text: str | None = None
-    dialog_text: str | None = None
 
     for row in tool_calls:
-        function_call = row.get("functionCall")
-        if not isinstance(function_call, dict):
+        if not isinstance(row, dict):
             continue
-        name = str(function_call.get("name") or "").strip()
+        function_data = row.get("function")
+        if not isinstance(function_data, dict):
+            continue
+        name = str(function_data.get("name") or "").strip()
         if not name:
             continue
-        arguments = _parse_tool_call_arguments(function_call.get("arguments"))
-        if name == "request_confirmation":
-            plan = str(arguments.get("plan") or "").strip()
-            if plan:
-                confirmation_text = plan
-            continue
+        arguments = _parse_tool_call_arguments(function_data.get("arguments"))
         if name == "ask_user":
             q = str(arguments.get("question") or "").strip()
             if q:
-                dialog_text = q
+                ask_user_text = q
             continue
         if name == "reply":
             m = str(arguments.get("message") or "").strip()
             if m:
-                dialog_text = m
+                reply_text = m
             continue
         payload = dict(arguments)
         payload["action"] = name
         operations.append(_normalize_action_payload(payload))
 
-    if not operations:
-        return ParsedCommand(
+    if ask_user_text:
+        command = ParsedCommand(
             action="unknown",
-            hint=dialog_text or confirmation_text or "Нужны уточнения по запросу.",
-            needs_confirmation=bool(confirmation_text),
-            llm_reply=dialog_text or confirmation_text,
+            hint=ask_user_text,
+            llm_reply=ask_user_text,
             raw_text=raw_text,
         )
+        return command, {
+            "text_source": "tool.ask_user",
+            "user_text": _preview(ask_user_text),
+            "actions_count": 0,
+            "actions": [],
+            "has_message_content": bool(content_text),
+        }
+
+    if not operations:
+        visible_text = reply_text or content_text
+        if visible_text:
+            command = ParsedCommand(
+                action="unknown",
+                hint=visible_text,
+                llm_reply=visible_text,
+                raw_text=raw_text,
+            )
+            return command, {
+                "text_source": "tool.reply" if reply_text else "message.content",
+                "user_text": _preview(visible_text),
+                "actions_count": 0,
+                "actions": [],
+                "has_message_content": bool(content_text),
+            }
+        command = ParsedCommand(
+            action="unknown",
+            hint="Нужны уточнения по запросу.",
+            raw_text=raw_text,
+        )
+        return command, {
+            "text_source": "none",
+            "user_text": "",
+            "actions_count": 0,
+            "actions": [],
+            "has_message_content": False,
+        }
 
     if len(operations) == 1:
         command = ParsedCommand.model_validate(operations[0])
     else:
-        command = ParsedCommand(
-            action="multi_action",
-            operations=operations,
-            raw_text=raw_text,
-        )
+        command = ParsedCommand(action="multi_action", operations=operations, raw_text=raw_text)
 
-    if confirmation_text:
-        command.needs_confirmation = True
-        command.llm_reply = confirmation_text
-    if dialog_text:
-        command.llm_reply = dialog_text
+    display_text = reply_text or content_text
+    if display_text:
+        command.llm_reply = display_text
     command.raw_text = raw_text
-    return command
+
+    action_names = [str(item.get("action") or "") for item in operations if isinstance(item, dict)]
+    return command, {
+        "text_source": "tool.reply" if reply_text else ("message.content" if content_text else "none"),
+        "user_text": _preview(display_text),
+        "actions_count": len(action_names),
+        "actions": action_names,
+        "has_message_content": bool(content_text),
+    }
 
 
 def _parse_tool_call_arguments(raw_arguments: Any) -> dict[str, Any]:
@@ -321,40 +593,83 @@ def _parse_tool_call_arguments(raw_arguments: Any) -> dict[str, Any]:
     return {}
 
 
+def _json_body_for_log(obj: Any) -> str:
+    """Полный JSON для файла лога (как уходит в httpx json=...)."""
+    try:
+        return json.dumps(obj, ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        return json.dumps({"_serialization_error": repr(obj)}, ensure_ascii=False, indent=2)
+
+
 def _write_debug_trace(
+    *,
     debug_dir: Path,
-    mode: str,
-    request_parts: list[str],
-    request_user_text: str,
-    response_raw: dict[str, Any],
-    response_text: str,
-    repaired_response_text: str = "",
+    request_summary: dict[str, Any],
+    response_summary: dict[str, Any],
+    routing_summary: dict[str, Any],
+    request_payload: dict[str, Any] | None = None,
 ) -> None:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     file_path = debug_dir / f"{stamp}_{uuid4().hex[:8]}.md"
+    mode_log = str(request_summary.get("mode_log") or request_summary.get("mode") or "")
+    parts_lines = request_summary.get("request_parts_lines")
+    if not isinstance(parts_lines, list):
+        parts_lines = []
+    header: list[str] = [
+        "# LLM Request Log",
+        "",
+        f"mode: {mode_log}",
+        "request_parts:",
+        *[str(line) for line in parts_lines],
+        "",
+        "## Параметры запроса",
+        f"- request.endpoint: {request_summary.get('endpoint', '')}",
+        f"- request.mode_internal: {request_summary.get('mode', '')}",
+        f"- request.model: {request_summary.get('model', '')}",
+        f"- request.params.temperature: {request_summary.get('params', {}).get('temperature', '')}",
+        f"- request.params.max_tokens: {request_summary.get('params', {}).get('max_tokens', '')}",
+        f"- request.params.tool_choice: {request_summary.get('params', {}).get('tool_choice', '')}",
+        f"- request.params.stream: {request_summary.get('params', {}).get('stream', '')}",
+        f"- request.messages_count: {request_summary.get('messages_count', 0)}",
+        f"- request.system_prompt_chars: {request_summary.get('system_prompt_chars', '')}",
+        f"- request.parts_sent: {json.dumps(request_summary.get('parts_sent', {}), ensure_ascii=False)}",
+        "",
+    ]
+    if request_payload is not None:
+        header.extend(
+            [
+                "## Тело HTTP-запроса к API (как есть, json=…)",
+                "",
+                "Ниже — тот же объект, который сериализуется в тело POST (Yandex completion).",
+                "",
+                "```json",
+                _json_body_for_log(request_payload),
+                "```",
+                "",
+            ]
+        )
+    header.append("## Response")
+    resp_note = str(response_summary.get("note") or "").strip()
+    response_block = [
+        f"- response.choices_count: {response_summary.get('choices_count', 0)}",
+        f"- response.finish_reason: {response_summary.get('finish_reason', '')}",
+        f"- response.message.content: {response_summary.get('message_content_preview', '')}",
+        f"- response.message.tool_calls.count: {response_summary.get('tool_calls_count', 0)}",
+        f"- response.message.tool_calls.names: {', '.join(response_summary.get('tool_call_names', [])) or '(none)'}",
+        f"- response.usage: {json.dumps(response_summary.get('usage'), ensure_ascii=False)}",
+    ]
+    if resp_note:
+        response_block.append(f"- response.note: {resp_note}")
     lines = [
-        f"# LLM Request Trace",
+        *header,
+        *response_block,
         "",
-        f"- mode: {mode}",
-        f"- request_parts: {', '.join(request_parts)}",
-        "",
-        "## Request",
-        "",
-        "### User text",
-        request_user_text,
-        "",
-        "## Response",
-        "",
-        "### Full response text",
-        response_text or "(empty)",
-        "",
-        "### Repaired response text",
-        repaired_response_text or "(no repair needed)",
-        "",
-        "### Raw API response",
-        "```json",
-        json.dumps(response_raw, ensure_ascii=False, indent=2),
-        "```",
+        "## Routing",
+        f"- routing.text_source: {routing_summary.get('text_source', '')}",
+        f"- routing.user_text: {routing_summary.get('user_text', '')}",
+        f"- routing.actions_count: {routing_summary.get('actions_count', 0)}",
+        f"- routing.actions: {json.dumps(routing_summary.get('actions', []), ensure_ascii=False)}",
+        f"- routing.parse_error: {routing_summary.get('parse_error', '')}",
         "",
     ]
     try:
@@ -364,81 +679,11 @@ def _write_debug_trace(
         logger.exception("Failed to write LLM trace file")
 
 
-def _extract_command_from_text(raw_text_out: str, raw_text: str) -> ParsedCommand:
-    if not raw_text_out:
-        raise ValueError("Yandex GPT returned empty response")
-    logger.info("LLM_TEXT_RESPONSE=%s", raw_text_out)
-    try:
-        parsed = _parse_json_payload(raw_text_out)
-    except json.JSONDecodeError:
-        logger.warning("Yandex GPT returned non-JSON payload: %s", raw_text_out[:500])
-        if _looks_like_plain_text_response(raw_text_out):
-            excerpt = _short_excerpt(raw_text_out)
-            raise ValueError(f"LLM_PLAIN_TEXT_RESPONSE: {excerpt}")
-        raise ValueError("Yandex GPT response is not valid JSON")
-    logger.info("LLM_PARSED_JSON=%s", json.dumps(parsed, ensure_ascii=False))
-
-    cmd = _build_command(parsed, raw_text=raw_text)
-    cmd.raw_text = raw_text
-    return cmd
-
-
-def _parse_json_payload(raw_text: str) -> dict[str, Any]:
-    payload = raw_text.strip()
-    if payload.startswith("```"):
-        payload = re.sub(r"^```(?:json)?\s*", "", payload, flags=re.IGNORECASE)
-        payload = re.sub(r"\s*```$", "", payload)
-    return json.loads(payload)
-
-
-def _looks_like_plain_text_response(raw_text: str) -> bool:
-    payload = raw_text.strip()
-    if not payload:
-        return False
-    if payload.startswith("{") or payload.startswith("```"):
-        return False
-    return True
-
-
-def _short_excerpt(raw_text: str, max_len: int = 160) -> str:
-    compact = " ".join(raw_text.strip().split())
-    if len(compact) <= max_len:
-        return compact
-    return f"{compact[:max_len].rstrip()}..."
-
-
-def _build_command(parsed: dict[str, Any], raw_text: str) -> ParsedCommand:
-    reply = str(parsed.get("reply") or "").strip() or None
-    if isinstance(parsed.get("actions"), list):
-        actions = [item for item in parsed["actions"] if isinstance(item, dict)]
-        normalized_actions = [_normalize_action_payload(item) for item in actions]
-        need_confirmation = bool(parsed.get("need_confirmation", False))
-        if not normalized_actions:
-            return ParsedCommand(
-                action="unknown",
-                hint=reply or "Нужны уточнения по запросу.",
-                needs_confirmation=False,
-                llm_reply=reply,
-                raw_text=raw_text,
-            )
-        if len(normalized_actions) == 1:
-            command = ParsedCommand.model_validate(normalized_actions[0])
-            command.needs_confirmation = need_confirmation
-            command.llm_reply = reply
-            return command
-        return ParsedCommand(
-            action="multi_action",
-            operations=normalized_actions,
-            needs_confirmation=need_confirmation,
-            llm_reply=reply,
-            raw_text=raw_text,
-        )
-
-    normalized = _normalize_action_payload(parsed)
-    command = ParsedCommand.model_validate(normalized)
-    if reply:
-        command.llm_reply = reply
-    return command
+def _preview(value: str | None, max_len: int = 220) -> str:
+    text = str(value or "").strip()
+    if len(text) <= max_len:
+        return text
+    return f"{text[:max_len - 1].rstrip()}…"
 
 
 def _normalize_action_payload(raw: dict[str, Any]) -> dict[str, Any]:
