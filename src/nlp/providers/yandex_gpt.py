@@ -26,6 +26,7 @@ def _empty_response_summary() -> dict[str, Any]:
         "message_content_preview": "",
         "tool_calls_count": 0,
         "tool_call_names": [],
+        "tool_calls_sequence": [],
         "usage": None,
         "note": "",
     }
@@ -171,22 +172,29 @@ class YandexGptProvider:
             command, routing = _extract_command_from_openai_response(response_data, raw_text=text)
         except Exception as exc:
             if ptr is not None and hasattr(ptr, "add"):
-                ptr.add("02d_parse_llm_response", False, str(exc))
+                extra = ""
+                seq_err = response_summary.get("tool_calls_sequence") or []
+                if isinstance(seq_err, list) and seq_err:
+                    parts_err = [str(x.get("name") or "?") for x in seq_err if isinstance(x, dict)]
+                    extra = " | llm_tools_order=" + " → ".join(parts_err)[:320]
+                ptr.add("02d_parse_llm_response", False, f"{exc!s}{extra}")
             _write_debug_trace(
                 debug_dir=self._debug_dir,
                 request_summary=request_summary,
                 response_summary=response_summary,
                 routing_summary={"parse_error": str(exc)},
                 request_payload=payload,
+                response_data=response_data,
             )
             raise
 
         if ptr is not None and hasattr(ptr, "add"):
-            ptr.add(
-                "02d_parse_llm_response",
-                True,
-                f"routing={routing.get('text_source', '')} actions={routing.get('actions_count', 0)}",
-            )
+            detail_ok = f"routing={routing.get('text_source', '')} actions={routing.get('actions_count', 0)}"
+            seq_ok = response_summary.get("tool_calls_sequence") or []
+            if isinstance(seq_ok, list) and seq_ok:
+                parts_ok = [str(x.get("name") or "?") for x in seq_ok if isinstance(x, dict)]
+                detail_ok += " llm_tools_order=" + " → ".join(parts_ok)[:400]
+            ptr.add("02d_parse_llm_response", True, detail_ok)
 
         _write_debug_trace(
             debug_dir=self._debug_dir,
@@ -194,6 +202,7 @@ class YandexGptProvider:
             response_summary=response_summary,
             routing_summary=routing,
             request_payload=payload,
+            response_data=response_data,
         )
         return command
 
@@ -246,6 +255,7 @@ class YandexGptProvider:
             "card_title": str(context.get("card_title") or ""),
             "card_snapshot": str(context.get("card_snapshot") or ""),
             "lists": str(context.get("lists") or "—"),
+            "labels_list": str(context.get("labels_list") or ""),
         }
         keys_in_template = _unique_placeholder_keys_in_template(template)
         mode_log = "card" if mode == "card_context" else "general"
@@ -324,6 +334,7 @@ _PLACEHOLDER_RU = {
     "card_title": "название карточки",
     "card_snapshot": "снимок одной карточки",
     "lists": "списки колонок",
+    "labels_list": "лейблы доски (строка)",
 }
 
 
@@ -442,6 +453,7 @@ def _build_response_summary(response_data: dict[str, Any]) -> dict[str, Any]:
             "message_content_preview": "",
             "tool_calls_count": 0,
             "tool_call_names": [],
+            "tool_calls_sequence": [],
             "usage": response_data.get("usage"),
         }
     first = choices[0] if isinstance(choices[0], dict) else {}
@@ -450,20 +462,29 @@ def _build_response_summary(response_data: dict[str, Any]) -> dict[str, Any]:
     tool_calls = message.get("tool_calls")
     tool_calls_list = tool_calls if isinstance(tool_calls, list) else []
     names: list[str] = []
-    for item in tool_calls_list:
+    sequence: list[dict[str, Any]] = []
+    for pos, item in enumerate(tool_calls_list, start=1):
         if not isinstance(item, dict):
+            sequence.append({"position": pos, "name": "(invalid tool_calls entry)"})
             continue
         fn = item.get("function")
+        name = ""
         if isinstance(fn, dict):
             name = str(fn.get("name") or "").strip()
-            if name:
-                names.append(name)
+        entry: dict[str, Any] = {"position": pos, "name": name or "(no function name)"}
+        tid = str(item.get("id") or "").strip()
+        if tid:
+            entry["id"] = tid
+        sequence.append(entry)
+        if name:
+            names.append(name)
     return {
         "choices_count": len(choices),
         "finish_reason": str(first.get("finish_reason") or ""),
         "message_content_preview": _preview(content),
         "tool_calls_count": len(tool_calls_list),
         "tool_call_names": names,
+        "tool_calls_sequence": sequence,
         "usage": response_data.get("usage"),
     }
 
@@ -593,6 +614,70 @@ def _parse_tool_call_arguments(raw_arguments: Any) -> dict[str, Any]:
     return {}
 
 
+_MAX_ASSISTANT_LOG_CONTENT_CHARS = 200_000
+
+
+def _truncate_assistant_content_for_log(text: str) -> str:
+    if len(text) <= _MAX_ASSISTANT_LOG_CONTENT_CHARS:
+        return text
+    total = len(text)
+    half = _MAX_ASSISTANT_LOG_CONTENT_CHARS // 2
+    return (
+        text[:half]
+        + f"\n\n… [текст обрезан для лога: всего символов {total}, в файле не более {_MAX_ASSISTANT_LOG_CONTENT_CHARS}] …\n\n"
+        + text[total - half :]
+    )
+
+
+def _assistant_message_full_log(response_data: dict[str, Any]) -> dict[str, Any] | None:
+    """Снимок ответа assistant: полный content + все tool_calls с сырыми и разобранными arguments (порядок как в API)."""
+    choices = response_data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    raw_tool_calls = message.get("tool_calls")
+    tool_calls_list = raw_tool_calls if isinstance(raw_tool_calls, list) else []
+    content = _truncate_assistant_content_for_log(str(message.get("content") or ""))
+    detail: list[dict[str, Any]] = []
+    for pos, item in enumerate(tool_calls_list, start=1):
+        if not isinstance(item, dict):
+            detail.append({"position": pos, "note": "invalid tool_calls entry", "raw": str(item)[:800]})
+            continue
+        fn = item.get("function")
+        name = ""
+        raw_args: Any = None
+        if isinstance(fn, dict):
+            name = str(fn.get("name") or "").strip()
+            raw_args = fn.get("arguments")
+        parsed = _parse_tool_call_arguments(raw_args)
+        if isinstance(raw_args, str):
+            raw_str = raw_args
+        elif raw_args is not None:
+            try:
+                raw_str = json.dumps(raw_args, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                raw_str = str(raw_args)
+        else:
+            raw_str = ""
+        detail.append(
+            {
+                "position": pos,
+                "id": str(item.get("id") or ""),
+                "type": str(item.get("type") or ""),
+                "function_name": name or "(no function name)",
+                "arguments_raw": raw_str,
+                "arguments_parsed": parsed,
+            }
+        )
+    return {
+        "role": "assistant",
+        "finish_reason": str(first.get("finish_reason") or ""),
+        "content": content,
+        "tool_calls": detail,
+    }
+
+
 def _json_body_for_log(obj: Any) -> str:
     """Полный JSON для файла лога (как уходит в httpx json=...)."""
     try:
@@ -608,6 +693,7 @@ def _write_debug_trace(
     response_summary: dict[str, Any],
     routing_summary: dict[str, Any],
     request_payload: dict[str, Any] | None = None,
+    response_data: dict[str, Any] | None = None,
 ) -> None:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     file_path = debug_dir / f"{stamp}_{uuid4().hex[:8]}.md"
@@ -656,21 +742,59 @@ def _write_debug_trace(
         f"- response.message.content: {response_summary.get('message_content_preview', '')}",
         f"- response.message.tool_calls.count: {response_summary.get('tool_calls_count', 0)}",
         f"- response.message.tool_calls.names: {', '.join(response_summary.get('tool_call_names', [])) or '(none)'}",
-        f"- response.usage: {json.dumps(response_summary.get('usage'), ensure_ascii=False)}",
     ]
+    seq = response_summary.get("tool_calls_sequence")
+    if isinstance(seq, list) and seq:
+        response_block.append(
+            f"- response.message.tool_calls.sequence_json: {json.dumps(seq, ensure_ascii=False)}"
+        )
+        response_block.append("- response.message.tool_calls.order (как в ответе API, сверху вниз):")
+        for entry in seq:
+            if not isinstance(entry, dict):
+                continue
+            nm = str(entry.get("name") or "")
+            pos = entry.get("position", "")
+            tid = str(entry.get("id") or "").strip()
+            suffix = f" id={tid}" if tid else ""
+            response_block.append(f"  {pos}. {nm}{suffix}")
+    else:
+        response_block.append("- response.message.tool_calls.order: (нет вызовов инструментов)")
+    response_block.append(f"- response.usage: {json.dumps(response_summary.get('usage'), ensure_ascii=False)}")
     if resp_note:
         response_block.append(f"- response.note: {resp_note}")
-    lines = [
-        *header,
-        *response_block,
-        "",
+    assistant_full = (
+        _assistant_message_full_log(response_data)
+        if isinstance(response_data, dict)
+        else None
+    )
+    if assistant_full and (
+        str(assistant_full.get("content") or "").strip() or assistant_full.get("tool_calls")
+    ):
+        response_block.append("")
+        response_block.append("## Response — assistant (полный текст и параметры tools, порядок как в API)")
+        response_block.append("")
+        response_block.append("```json")
+        response_block.append(_json_body_for_log(assistant_full))
+        response_block.append("```")
+    routing_lines: list[str] = [
         "## Routing",
         f"- routing.text_source: {routing_summary.get('text_source', '')}",
         f"- routing.user_text: {routing_summary.get('user_text', '')}",
         f"- routing.actions_count: {routing_summary.get('actions_count', 0)}",
         f"- routing.actions: {json.dumps(routing_summary.get('actions', []), ensure_ascii=False)}",
         f"- routing.parse_error: {routing_summary.get('parse_error', '')}",
+    ]
+    llm_seq_routing = response_summary.get("tool_calls_sequence")
+    if isinstance(llm_seq_routing, list) and llm_seq_routing:
+        routing_lines.append(
+            f"- routing.llm_tool_calls_sequence_json: {json.dumps(llm_seq_routing, ensure_ascii=False)}"
+        )
+    routing_lines.append("")
+    lines = [
+        *header,
+        *response_block,
         "",
+        *routing_lines,
     ]
     try:
         file_path.write_text("\n".join(lines), encoding="utf-8")

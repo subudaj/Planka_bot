@@ -26,5 +26,7 @@ def build_application(token: str, handlers: BotHandlers) -> Application:
     app.add_handler(CallbackQueryHandler(handlers.handle_open_card, pattern=r"^open_card:"))
     app.add_handler(CallbackQueryHandler(handlers.handle_show_card_snapshot, pattern=r"^show_card:"))
     app.add_handler(CallbackQueryHandler(handlers.handle_show_group_setup, pattern=r"^show_group_setup$"))
+    app.add_handler(CallbackQueryHandler(handlers.handle_confirm_action_yes, pattern=r"^confirm_action_yes$"))
+    app.add_handler(CallbackQueryHandler(handlers.handle_confirm_action_no, pattern=r"^confirm_action_no$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.handle_text))
     return app

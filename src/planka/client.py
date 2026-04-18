@@ -493,11 +493,52 @@ class PlankaClient:
                 return task
         return None
 
+    async def find_task_in_checklist_by_name(
+        self,
+        card_id: str,
+        checklist_name: str,
+        task_name: str,
+    ) -> dict[str, Any] | None:
+        """Сначала чек-лист на карточке, затем пункт только внутри него (без коллизий имён между списками)."""
+        tl = await self.find_task_list_on_card_by_name(card_id, checklist_name)
+        if not tl or tl.get("id") is None:
+            return None
+        tl_id = str(tl["id"])
+        target = normalize_name(task_name)
+        if not target:
+            return None
+
+        for attempt in range(3):
+            try:
+                tasks = await self.get_card_tasks(card_id)
+            except Exception:
+                tasks = []
+            for task in tasks:
+                if str(task.get("taskListId") or "") != tl_id:
+                    continue
+                if normalize_name(task.get("name", "") or "") == target:
+                    return task
+            if attempt < 2:
+                await asyncio.sleep(0.25)
+
+        board = await self.get_board_context()
+        included = board.get("included", {})
+        tasks = included.get("tasks", [])
+        if isinstance(tasks, list):
+            for task in tasks:
+                if task.get("cardId") != card_id:
+                    continue
+                if str(task.get("taskListId") or "") != tl_id:
+                    continue
+                if normalize_name(task.get("name", "") or "") == target:
+                    return task
+        return None
+
     async def get_task_lists_for_card(self, card_id: str) -> list[dict[str, Any]]:
         board = await self.get_board_context()
         included = board.get("included", {})
         lists = included.get("taskLists", [])
-        out = [tl for tl in lists if tl.get("cardId") == card_id]
+        out = [tl for tl in lists if str(tl.get("cardId") or "") == str(card_id)]
         out.sort(key=lambda x: x.get("position") or 0)
         return out
 

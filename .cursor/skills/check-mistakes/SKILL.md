@@ -52,6 +52,40 @@ Diagnostic progress:
 - [ ] Step F: Clear user report written
 ```
 
+## Freshness and Match Validation (always after a fresh failure)
+
+Use this block every time the skill is run right after a failed test/error.
+
+1. Time relevance first:
+   - Focus on **today's** events.
+   - Prefer the **latest** terminal output and the **latest** generated log files.
+   - If multiple files exist, pick the newest one; if needed, also check 1-2 files right before it.
+2. Near-last event rule:
+   - The failure evidence should be in the last (or near-last) events of the current day.
+   - If a chosen log looks old or unrelated, skip it and move to a newer candidate.
+3. User-text match rule:
+   - Split user-provided case into two parts:
+     - user message text (primary marker, highest priority),
+     - system error reply text (secondary marker, low priority).
+   - Always search **first** by user message text and require exact phrase match when possible.
+   - Use system error reply text only as additional confirmation, because it can repeat across many incidents.
+4. Search order for exact case matching:
+   - First: find the exact user phrase in newest logs/traces (request payloads, message history traces, Telegram handling traces).
+   - Second: in the same time window, verify nearby terminal error lines.
+   - Third: confirm that timeline is consistent (same run window, latest events).
+   - Example interpretation:
+     - If case includes `> Andrej Smirnov: привет, что ты умеешь?`, this phrase is the main key.
+     - Phrase like `Ошибка на этапе LLM: ...` is common and must not be the only evidence.
+5. If match is weak or missing:
+   - Do not claim final root cause.
+   - If only generic system error was found (but no user-phrase match), state that clearly.
+   - Report exactly what was found vs not found:
+     - found: <e.g. terminal error text / generic LLM stage failure line>,
+     - not found: <exact user message phrase in latest logs>.
+   - Then request the specific missing latest artifact needed to confirm the case.
+6. In final report:
+   - Briefly confirm that evidence is from the latest relevant logs/events and that phrase matching was checked.
+
 ### Step A - Console
 
 - Review recent error output from the latest run/test.

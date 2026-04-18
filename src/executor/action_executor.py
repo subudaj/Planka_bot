@@ -1,7 +1,17 @@
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+import re
+from typing import Any, Literal
 
 from src.nlp.contracts import ParsedCommand
 from src.planka.client import PlankaClient
+from src.planka.snapshot_render import (
+    format_checklist_block,
+    format_comments_block,
+    format_description_block,
+    format_labels_on_card_line,
+    format_update_card_labels_report_line,
+)
 
 
 @dataclass
@@ -16,6 +26,19 @@ class ActionOutcome:
     disambiguation: dict | None = None
     scope: str = "card"
     report_lines: list[str] = field(default_factory=list)
+    report_events: list["ReportEvent"] = field(default_factory=list)
+
+
+@dataclass
+class ReportEvent:
+    section: Literal["created", "added", "removed", "renamed", "changed", "moved"]
+    scope: Literal["board", "card"]
+    entity: str
+    lines: list[str]
+    success: bool = True
+    card_id: str | None = None
+    card_title: str | None = None
+    error: str | None = None
 
 
 class ActionExecutor:
@@ -53,6 +76,26 @@ class ActionExecutor:
         )
 
     async def _resolve_target_cards(self, command: ParsedCommand, context: dict) -> list[tuple[str, str | None]]:
+        # В режиме темы карточки (_runtime_mode != "general") привязка к карточке уже есть в сессии
+        # (current_card_id / last_card_id из темы). Не ищем карточку по имени в снимке GET /boards:
+        # там список карточек у Planka бывает неполным, из‑за этого ломались чеклисты и переносы.
+        if not self._is_general_mode(context):
+            fallback_card_id = str(
+                context.get("current_card_id")
+                or context.get("last_card_id")
+                or ""
+            ).strip()
+            if fallback_card_id:
+                fallback_title = str(context.get("last_card_title") or "").strip() or None
+                live_title: str | None = None
+                try:
+                    payload = await self._planka_req.get_card(fallback_card_id)
+                    item = payload.get("item") or {}
+                    live_title = str(item.get("name") or "").strip() or None
+                except Exception:
+                    live_title = None
+                return [(fallback_card_id, live_title or fallback_title)]
+
         resolved: list[tuple[str, str | None]] = []
         seen_ids: set[str] = set()
 
@@ -86,6 +129,16 @@ class ActionExecutor:
             return None
         return targets[0][0]
 
+    async def _find_task_for_checklist_item(self, command: ParsedCommand, card_id: str) -> dict[str, Any] | None:
+        """Пункт чек-листа: при указанном имени списка ищем только внутри него, иначе — по всей карточке."""
+        item = str(command.checklist_item_name or "").strip()
+        if not item:
+            return None
+        cl = str(command.checklist_name or "").strip()
+        if cl:
+            return await self._planka_req.find_task_in_checklist_by_name(card_id, cl, item)
+        return await self._planka_req.find_task_on_card_by_name(card_id, item)
+
     def _remember_card(self, context: dict, card_id: str | None, title: str | None) -> None:
         if self._is_general_mode(context):
             return
@@ -93,6 +146,61 @@ class ActionExecutor:
             context["last_card_id"] = card_id
         if title:
             context["last_card_title"] = title
+
+    async def _live_card_name(self, card_id: str | None) -> str | None:
+        """Актуальное имя карточки из Planka (GET /cards/:id)."""
+        if not card_id:
+            return None
+        try:
+            data = await self._planka_req.get_card(str(card_id))
+            item = data.get("item") or {}
+            name = str(item.get("name") or "").strip()
+            return name or None
+        except Exception:
+            return None
+
+    async def _hydrate_outcome_card_titles(self, outcome: ActionOutcome, context: dict) -> ActionOutcome:
+        """Имена для отчёта и темы — из API по id карточки; кэш чата только как запасной вариант."""
+        fb = str(context.get("last_card_title") or "").strip() or None
+        last_id = str(context.get("last_card_id") or "").strip() or None
+
+        pairs = list(outcome.affected_cards or [])
+        if not pairs:
+            if not outcome.card_id:
+                return outcome
+            live = await self._live_card_name(outcome.card_id)
+            title = (
+                (live and live.strip())
+                or (str(outcome.card_title or "").strip() or None)
+                or fb
+            )
+            return replace(
+                outcome,
+                card_title=title,
+                affected_cards=[(str(outcome.card_id), title)] if outcome.card_id else [],
+            )
+
+        new_pairs: list[tuple[str, str | None]] = []
+        for cid, old in pairs:
+            live = await self._live_card_name(cid)
+            t = (live and str(live).strip()) or (old and str(old).strip()) or None
+            if not t and (len(pairs) == 1 or (last_id and str(cid) == last_id)):
+                t = fb
+            new_pairs.append((str(cid), t))
+
+        main_id = outcome.card_id
+        if main_id:
+            main_title = next((x for c, x in new_pairs if c == str(main_id)), None) or outcome.card_title or fb
+        else:
+            main_id = new_pairs[0][0] if new_pairs else outcome.card_id
+            main_title = (new_pairs[0][1] if new_pairs else None) or outcome.card_title or fb
+
+        return replace(
+            outcome,
+            card_id=main_id or outcome.card_id,
+            card_title=main_title,
+            affected_cards=new_pairs,
+        )
 
     @staticmethod
     def _preview_text(value: str | None, max_len: int = 120) -> str:
@@ -118,12 +226,311 @@ class ActionExecutor:
             return None
         return None
 
+    @staticmethod
+    def _flatten_lines(lines: list[str]) -> list[str]:
+        out: list[str] = []
+        for row in lines:
+            for part in str(row or "").splitlines():
+                s = part.strip()
+                if s:
+                    out.append(s)
+        return out
+
+    @staticmethod
+    def _quoted(value: str) -> list[str]:
+        return re.findall(r"«([^»]+)»", str(value or ""))
+
+    @staticmethod
+    def _line_after_prefix(line: str, prefix: str) -> str:
+        if line.startswith(prefix):
+            return line[len(prefix) :].strip()
+        return ""
+
+    def _report_events_from_outcome(self, outcome: ActionOutcome) -> list[ReportEvent]:
+        if outcome.report_events:
+            return outcome.report_events
+
+        body = (
+            self._flatten_lines(outcome.report_lines)
+            if outcome.report_lines
+            else self._flatten_lines([outcome.text])
+        )
+        if not body:
+            return []
+
+        card_id = outcome.card_id
+        card_title = outcome.card_title
+        if outcome.affected_cards:
+            card_id = outcome.affected_cards[0][0]
+            card_title = outcome.affected_cards[0][1]
+
+        action = str(outcome.action or "")
+
+        if not outcome.success:
+            section_map = {
+                "move_card": "moved",
+                "update_card": "changed",
+                "update_comment": "changed",
+                "add_comment": "added",
+                "delete_comment": "removed",
+                "checklist_rename": "renamed",
+                "checklist_update": "changed",
+                "checklist_complete": "changed",
+                "checklist_uncomplete": "changed",
+                "checklist_delete": "removed",
+                "checklist_remove": "removed",
+                "delete_card": "removed",
+                "delete_list": "removed",
+                "delete_label": "removed",
+                "update_list": "renamed",
+                "update_label": "renamed",
+            }
+            section = section_map.get(action, "changed")
+            scope: Literal["board", "card"] = "board" if outcome.scope == "board" else "card"
+            return [
+                ReportEvent(
+                    section=section,  # type: ignore[arg-type]
+                    scope=scope,
+                    entity=action or "action",
+                    lines=[outcome.text.strip() or "Не удалось выполнить действие."],
+                    success=False,
+                    card_id=card_id,
+                    card_title=card_title,
+                    error=outcome.text.strip() or "Ошибка выполнения",
+                )
+            ]
+
+        events: list[ReportEvent] = []
+
+        if action in {"create_label", "update_label", "delete_label"}:
+            section = "created" if action == "create_label" else ("renamed" if action == "update_label" else "removed")
+            return [ReportEvent(section=section, scope="board", entity="board_label", lines=body)]  # type: ignore[arg-type]
+
+        if action in {"create_list", "update_list", "delete_list"}:
+            section = "created" if action == "create_list" else ("renamed" if action == "update_list" else "removed")
+            return [ReportEvent(section=section, scope="board", entity="board_column", lines=body)]  # type: ignore[arg-type]
+
+        if action == "move_card":
+            col = ""
+            for line in body:
+                if line.startswith("📁 КОЛОНКА:"):
+                    col = self._line_after_prefix(line, "📁 КОЛОНКА:")
+                    break
+            for cid, title in (outcome.affected_cards or [(card_id or "", card_title)]):
+                nm = str(title or "Без названия").strip()
+                lines = [f"📋 КАРТОЧКА: {nm}"]
+                if col:
+                    lines.append(f"📁 КОЛОНКА: {col}")
+                events.append(
+                    ReportEvent(
+                        section="moved",
+                        scope="card",
+                        entity="card_move",
+                        lines=lines,
+                        card_id=str(cid or "") or None,
+                        card_title=nm,
+                    )
+                )
+            return events
+
+        if action == "delete_card":
+            for cid, title in (outcome.affected_cards or [(card_id or "", card_title)]):
+                nm = str(title or "Без названия").strip()
+                events.append(
+                    ReportEvent(
+                        section="removed",
+                        scope="card",
+                        entity="card",
+                        lines=[f"📋 КАРТОЧКА: {nm} (удалена)"],
+                        card_id=str(cid or "") or None,
+                        card_title=nm,
+                    )
+                )
+            return events
+
+        if action == "create_card":
+            cur_card_id = card_id
+            cur_title = card_title
+            current_ev: "ReportEvent | None" = None
+
+            _SECTION_STARTS = (
+                "Создана карточка",
+                "📁 КОЛОНКА:",
+                "🏷️ Лейблы:",
+                "Изменённый список лейблов:",
+                "📝 Описание:",
+                "💬 КОММЕНТАРИИ:",
+                "🗂️ ЧЕК-ЛИСТ:",
+            )
+
+            def _mk(section: str, entity: str, lines: list[str]) -> "ReportEvent":
+                return ReportEvent(
+                    section=section,
+                    scope="card",
+                    entity=entity,
+                    lines=lines,
+                    card_id=cur_card_id,
+                    card_title=cur_title,
+                )
+
+            for line in body:
+                if line.startswith("Создана карточка"):
+                    if current_ev is not None:
+                        events.append(current_ev)
+                    q = self._quoted(line)
+                    if q:
+                        cur_title = q[0]
+                    current_ev = _mk("created", "card", [line])
+                elif line.startswith("📁 КОЛОНКА:"):
+                    if current_ev is not None:
+                        events.append(current_ev)
+                    current_ev = _mk("created", "card_column", [line])
+                elif line.startswith("🏷️ Лейблы:") or line.startswith("Изменённый список лейблов:"):
+                    if current_ev is not None:
+                        events.append(current_ev)
+                    label_val = line.split(":", 1)[1].strip()
+                    current_ev = _mk("added", "card_labels", [f"🏷️ Изменённый список лейблов: {label_val}"])
+                elif line.startswith("📝 Описание:"):
+                    if current_ev is not None:
+                        events.append(current_ev)
+                    current_ev = _mk("added", "description", [line])
+                elif line.startswith("💬 КОММЕНТАРИИ:"):
+                    if current_ev is not None:
+                        events.append(current_ev)
+                    current_ev = _mk("added", "comments", [line])
+                elif line.startswith("🗂️ ЧЕК-ЛИСТ:"):
+                    if current_ev is not None:
+                        events.append(current_ev)
+                    current_ev = _mk("added", "checklist", [line])
+                elif current_ev is not None:
+                    # continuation line (description text, comment text, checklist items)
+                    current_ev.lines.append(line)
+
+            if current_ev is not None:
+                events.append(current_ev)
+
+            return events or [
+                ReportEvent(
+                    section="created",
+                    scope="card",
+                    entity="card",
+                    lines=body,
+                    card_id=card_id,
+                    card_title=card_title,
+                )
+            ]
+
+        if action == "update_card":
+            parsed: list[tuple[str, str, list[str]]] = []
+            for line in body:
+                if line.startswith("Переименована карточка"):
+                    parsed.append(("renamed", "card", [line]))
+                elif line.startswith("📁 КОЛОНКА:"):
+                    parsed.append(("moved", "card_column", [line]))
+                elif line.startswith("📝 Описание:"):
+                    parsed.append(("changed", "description", [line]))
+                elif line.startswith("Изменённый список лейблов:"):
+                    parsed.append(("added", "card_labels", [f"🏷️ {line}"]))
+            targets = outcome.affected_cards or [(card_id or "", card_title)]
+            for cid, ttl in targets:
+                for section, entity, lines in parsed:
+                    events.append(
+                        ReportEvent(
+                            section=section,  # type: ignore[arg-type]
+                            scope="card",
+                            entity=entity,
+                            lines=lines,
+                            card_id=str(cid or "") or None,
+                            card_title=str(ttl or "").strip() or None,
+                        )
+                    )
+            return events or [
+                ReportEvent(
+                    section="changed",
+                    scope="card",
+                    entity="card",
+                    lines=body,
+                    card_id=card_id,
+                    card_title=card_title,
+                )
+            ]
+
+        if action in {"add_comment", "update_comment", "delete_comment"}:
+            section = "added" if action == "add_comment" else ("changed" if action == "update_comment" else "removed")
+            events = []
+            for cid, ttl in (outcome.affected_cards or [(card_id or "", card_title)]):
+                events.append(
+                    ReportEvent(
+                        section=section,  # type: ignore[arg-type]
+                        scope="card",
+                        entity="comments",
+                        lines=body,
+                        card_id=str(cid or "") or None,
+                        card_title=str(ttl or "").strip() or None,
+                    )
+                )
+            return events
+
+        if action in {
+            "checklist_create",
+            "checklist_add_item",
+            "checklist_remove",
+            "checklist_rename",
+            "checklist_update",
+            "checklist_delete",
+            "checklist_complete",
+            "checklist_uncomplete",
+        }:
+            sec_map = {
+                "checklist_create": "added",
+                "checklist_add_item": "added",
+                "checklist_remove": "removed",
+                "checklist_rename": "renamed",
+                "checklist_update": "changed",
+                "checklist_delete": "removed",
+                "checklist_complete": "changed",
+                "checklist_uncomplete": "changed",
+            }
+            events = []
+            for cid, ttl in (outcome.affected_cards or [(card_id or "", card_title)]):
+                events.append(
+                    ReportEvent(
+                        section=sec_map[action],  # type: ignore[arg-type]
+                        scope="card",
+                        entity="checklist",
+                        lines=body,
+                        card_id=str(cid or "") or None,
+                        card_title=str(ttl or "").strip() or None,
+                    )
+                )
+            return events
+
+        if action == "multi_action":
+            return []
+
+        return [
+            ReportEvent(
+                section="changed",
+                scope="card" if outcome.scope == "card" else "board",
+                entity=action or "action",
+                lines=body,
+                card_id=card_id,
+                card_title=card_title,
+            )
+        ]
+
     async def execute(self, command: ParsedCommand, context: dict) -> ActionOutcome:
         if getattr(self, "_exec_depth", 0) == 0:
             self._ctx_planka = context.get("_planka") or self._planka
         self._exec_depth = getattr(self, "_exec_depth", 0) + 1
+        depth = self._exec_depth
         try:
-            return await self._run_execute(command, context)
+            outcome = await self._run_execute(command, context)
+            if not outcome.report_events:
+                outcome = replace(outcome, report_events=self._report_events_from_outcome(outcome))
+            if depth == 1:
+                outcome = await self._hydrate_outcome_card_titles(outcome, context)
+            return outcome
         finally:
             self._exec_depth -= 1
             if self._exec_depth == 0:
@@ -149,25 +556,36 @@ class ActionExecutor:
             success = all(item.success for item in outcomes) if outcomes else False
             text = "\n".join([item.text for item in outcomes]) if outcomes else "Нет действий для выполнения."
             scope = "board" if outcomes and all(item.scope == "board" for item in outcomes) else "card"
-            merged_targets: list[tuple[str, str | None]] = []
-            seen_ids: set[str] = set()
+            order_ids: list[str] = []
+            by_id_titles: dict[str, list[str | None]] = defaultdict(list)
             for item in outcomes:
                 for card_id, card_title in item.affected_cards:
-                    if card_id in seen_ids:
-                        continue
-                    seen_ids.add(card_id)
-                    merged_targets.append((card_id, card_title))
+                    cid = str(card_id)
+                    by_id_titles[cid].append(card_title)
+                    if cid not in order_ids:
+                        order_ids.append(cid)
+            merged_targets: list[tuple[str, str | None]] = []
+            for cid in order_ids:
+                picked: str | None = None
+                for t in by_id_titles[cid]:
+                    if t and str(t).strip():
+                        picked = str(t).strip()
+                        break
+                merged_targets.append((cid, picked))
             main_card_id = merged_targets[0][0] if merged_targets else None
             main_card_title = merged_targets[0][1] if merged_targets else None
             merged_report: list[str] = []
+            merged_events: list[ReportEvent] = []
             for item in outcomes:
                 if item.report_lines:
-                    merged_report.extend([ln.strip() for ln in item.report_lines if str(ln).strip()])
+                    merged_report.extend([str(ln).strip() for ln in item.report_lines if str(ln).strip()])
                 else:
                     for row in str(item.text or "").splitlines():
                         c = row.strip()
                         if c:
                             merged_report.append(c)
+                if item.report_events:
+                    merged_events.extend(item.report_events)
             return ActionOutcome(
                 text=text,
                 action="multi_action",
@@ -177,6 +595,7 @@ class ActionExecutor:
                 affected_cards=merged_targets,
                 scope=scope,
                 report_lines=merged_report,
+                report_events=merged_events,
             )
 
         if command.action == "create_list":
@@ -184,20 +603,22 @@ class ActionExecutor:
             existing_list_id = await self._planka_req.resolve_list_id_by_name(name)
             if existing_list_id:
                 return ActionOutcome(
-                    text=f"Колонка уже существует: {name}",
+                    text=f"📂 Список уже существует: {name}",
                     action=command.action,
                     success=True,
                     scope="board",
+                    report_lines=[f"📁 КОЛОНКА: «{name}» (уже есть)"],
                 )
             created = await self._planka_req.create_list(name)
             lid = (created.get("item") or {}).get("id")
             if lid and not self._is_general_mode(context):
                 context["default_list_id"] = str(lid)
             return ActionOutcome(
-                text=f"Колонка «{name}» создана на доске. Новые карточки без указания колонки будут попадать в неё.",
+                text=f"📂 Добавлен новый список «{name}».",
                 action=command.action,
                 success=True,
                 scope="board",
+                report_lines=[f"Добавлена колонка на доске.\n📁 КОЛОНКА: «{name}»"],
             )
 
         if command.action == "update_list":
@@ -234,6 +655,7 @@ class ActionExecutor:
                 action=command.action,
                 success=True,
                 scope="board",
+                report_lines=[f"📁 КОЛОНКА: «{old_name}» → «{new_name}»"],
             )
 
         if command.action == "delete_list":
@@ -253,17 +675,6 @@ class ActionExecutor:
                     success=False,
                     scope="board",
                 )
-            cards = await self._planka_req.get_cards_for_list(str(list_id))
-            if cards:
-                return ActionOutcome(
-                    text=(
-                        f"Нельзя удалить колонку «{target_name}»: она не пустая "
-                        f"(карточек: {len(cards)}). Сначала перенесите или удалите карточки."
-                    ),
-                    action=command.action,
-                    success=False,
-                    scope="board",
-                )
             await self._planka_req.delete_list(str(list_id))
             if not self._is_general_mode(context) and str(context.get("default_list_id") or "") == str(list_id):
                 context["default_list_id"] = None
@@ -272,6 +683,7 @@ class ActionExecutor:
                 action=command.action,
                 success=True,
                 scope="board",
+                report_lines=[f"📁 КОЛОНКА: «{target_name}»"],
             )
 
         if command.action == "create_label":
@@ -279,17 +691,19 @@ class ActionExecutor:
             existing = await self._planka_req.find_label_by_name(name)
             if existing:
                 return ActionOutcome(
-                    text=f"Лейбл уже существует: {name}",
+                    text=f"🏷️ Лейбл уже существует: {name}",
                     action=command.action,
                     success=True,
                     scope="board",
+                    report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{name}» (уже есть)"],
                 )
             await self._planka_req.create_label(name=name)
             return ActionOutcome(
-                text=f"Лейбл создан: {name}",
+                text=f"🏷️ Добавлен новый лейбл «{name}».",
                 action=command.action,
                 success=True,
                 scope="board",
+                report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ {name}"],
             )
 
         if command.action == "update_label":
@@ -324,6 +738,7 @@ class ActionExecutor:
                 action=command.action,
                 success=True,
                 scope="board",
+                report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{old_name}» → «{new_name}»"],
             )
 
         if command.action == "delete_label":
@@ -349,6 +764,7 @@ class ActionExecutor:
                 action=command.action,
                 success=True,
                 scope="board",
+                report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{name}» (удалён)"],
             )
 
         if command.action == "create_card":
@@ -389,16 +805,18 @@ class ActionExecutor:
                 missing = await self._planka_req.set_card_labels_by_names(str(card_id), command.labels)
                 if missing:
                     ok_labels = [ln for ln in command.labels if ln not in set(missing)]
-                    lines = [f"Создана карточка «{title}» в колонке «{col_display}»."]
-                    if ok_labels:
-                        lines.append(f"Назначены лейблы: {', '.join(ok_labels)}.")
-                    lines.append(f"На доске нет лейблов с именами: {', '.join(missing)}.")
+                    lines = [f"Создана карточка «{title}».", f"📁 КОЛОНКА: {col_display}"]
+                    fl = format_labels_on_card_line(ok_labels)
+                    if fl:
+                        lines.append(fl)
+                    lines.append(f"⚠️ Лейблы не найдены на доске: {', '.join(missing)}.")
                     return ActionOutcome(
                         text="\n".join(lines),
                         action=command.action,
                         success=True,
                         card_id=str(card_id) if card_id is not None else None,
                         card_title=title,
+                        affected_cards=[(str(card_id), title)] if card_id is not None else [],
                         report_lines=lines,
                     )
 
@@ -415,16 +833,22 @@ class ActionExecutor:
             if command.comment and card_id:
                 await self._planka_req.add_comment(str(card_id), command.comment)
 
-            lines = [f"Создана карточка «{title}» в колонке «{col_display}»."]
+            lines = [f"Создана карточка «{title}».", f"📁 КОЛОНКА: {col_display}"]
             if command.description:
-                lines.append("Добавлено описание карточки.")
+                db = format_description_block(command.description)
+                if db:
+                    lines.append(db)
             if command.labels:
-                lines.append(f"Назначены лейблы: {', '.join(command.labels)}.")
+                fl = format_labels_on_card_line(list(command.labels))
+                if fl:
+                    lines.append(fl)
             if command.checklist and card_id:
-                lines.append(f"Создан чек-лист «{checklist_title}» с {len(command.checklist)} пунктами.")
+                done_flags = list(command.checklist_completed) if command.checklist_completed else None
+                lines.append(format_checklist_block(checklist_title, list(command.checklist), completed=done_flags))
             if command.comment and card_id:
-                pv = self._preview_text(command.comment)
-                lines.append(f"Добавлен комментарий: «{pv}».")
+                fc = format_comments_block([command.comment])
+                if fc:
+                    lines.append(fc)
             return ActionOutcome(
                 text="\n".join(lines),
                 action=command.action,
@@ -460,21 +884,22 @@ class ActionExecutor:
             self._remember_card(context, targets[0][0], targets[0][1] or context.get("last_card_title"))
             col = (command.column or "").strip() or "—"
             if len(targets) > 1:
-                lines = [f"Перемещены карточки в колонку «{col}»:"]
-                lines.extend([f"— «{name or 'без названия'}»" for _, name in targets])
+                body = "\n".join([f"📋 КАРТОЧКА: {name or 'без названия'}" for _, name in targets])
+                block = f"Перемещено в «{col}».\n📁 КОЛОНКА: {col}\n{body}"
                 return ActionOutcome(
-                    text="\n".join(lines),
+                    text=block,
                     action=command.action,
                     success=True,
                     card_id=targets[0][0],
                     card_title=targets[0][1] or context.get("last_card_title"),
                     affected_cards=targets,
-                    report_lines=lines,
+                    report_lines=[block],
                 )
             one_name = targets[0][1] or context.get("last_card_title") or "без названия"
-            lines = [f"Перемещена карточка «{one_name}» в колонку «{col}»."]
+            block = f"Перемещено в «{col}».\n📁 КОЛОНКА: {col}\n📋 КАРТОЧКА: {one_name}"
+            lines = [block]
             return ActionOutcome(
-                text=lines[0],
+                text=block,
                 action=command.action,
                 success=True,
                 card_id=targets[0][0],
@@ -497,9 +922,9 @@ class ActionExecutor:
             self._remember_card(context, targets[0][0], targets[0][1] or context.get("last_card_title"))
             pv = self._preview_text(text or "")
             if len(targets) > 1:
-                lines = [f"Комментарий добавлен к {len(targets)} карточкам:"]
-                lines.extend([f"— «{name or 'без названия'}»" for _, name in targets])
-                lines.append(f"Текст: «{pv}»")
+                fc = format_comments_block([text or ""])
+                lines = [fc] if fc else []
+                lines.extend([f"📋 КАРТОЧКА: {name or 'без названия'}" for _, name in targets])
                 return ActionOutcome(
                     text="\n".join(lines),
                     action=command.action,
@@ -509,22 +934,23 @@ class ActionExecutor:
                     affected_cards=targets,
                     report_lines=lines,
                 )
-            one_name = targets[0][1] or context.get("last_card_title") or "без названия"
-            lines = [f"Комментарий добавлен к карточке «{one_name}».", f"Текст: «{pv}»"]
+            fc = format_comments_block([str(text or "")])
+            display = fc or f"💬 Комментарий: «{pv}»"
             return ActionOutcome(
-                text="\n".join(lines),
+                text=display,
                 action=command.action,
                 success=True,
                 card_id=targets[0][0],
                 card_title=context.get("last_card_title"),
                 affected_cards=targets,
-                report_lines=lines,
+                report_lines=[fc] if fc else [display],
             )
 
         if command.action == "update_comment":
             card_id = await self._resolve_card_id(command, context)
             if not card_id:
                 return ActionOutcome(text="Нет карточки для изменения комментария.", action=command.action, success=False)
+            card_title = context.get("last_card_title")
             if not command.comment:
                 return ActionOutcome(
                     text="Укажите фрагмент комментария, который нужно изменить.",
@@ -538,16 +964,17 @@ class ActionExecutor:
             if not comment_row or not comment_row.get("id"):
                 return ActionOutcome(text="Не нашёл комментарий для изменения.", action=command.action, success=False)
             await self._planka_req.update_comment(str(comment_row["id"]), new_text)
-            lines = [
-                "Комментарий обновлён.",
-                f"Было: «{self._preview_text(command.comment, 80)}».",
-                f"Стало: «{self._preview_text(new_text, 80)}».",
-            ]
+            old_snip = self._preview_text(command.comment, 200)
+            new_snip = self._preview_text(new_text, 200)
+            merged = format_comments_block([f"{old_snip} → {new_snip}"])
+            lines = [merged] if merged else [f"💬 Комментарий обновлён: «{old_snip}» → «{new_snip}»"]
             return ActionOutcome(
-                text="\n".join(lines),
+                text=lines[0],
                 action=command.action,
                 success=True,
                 card_id=card_id,
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
                 report_lines=lines,
             )
 
@@ -555,6 +982,7 @@ class ActionExecutor:
             card_id = await self._resolve_card_id(command, context)
             if not card_id:
                 return ActionOutcome(text="Нет карточки для удаления комментария.", action=command.action, success=False)
+            card_title = context.get("last_card_title")
             if not command.comment:
                 return ActionOutcome(
                     text="Укажите фрагмент комментария, который нужно удалить.",
@@ -565,12 +993,16 @@ class ActionExecutor:
             if not comment_row or not comment_row.get("id"):
                 return ActionOutcome(text="Не нашёл комментарий для удаления.", action=command.action, success=False)
             await self._planka_req.delete_comment(str(comment_row["id"]))
-            lines = [f"Комментарий удалён (фрагмент: «{self._preview_text(command.comment, 100)}»)."]
+            pv = self._preview_text(command.comment, 200)
+            fc = format_comments_block([pv])
+            lines = [fc] if fc else [f"💬 Комментарий удалён: «{pv}»"]
             return ActionOutcome(
                 text=lines[0],
                 action=command.action,
                 success=True,
                 card_id=card_id,
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
                 report_lines=lines,
             )
 
@@ -619,17 +1051,18 @@ class ActionExecutor:
             if command.labels and missing:
                 if missing:
                     ok_labels = [ln for ln in command.labels if ln not in set(missing)]
-                    base_name = targets[0][1] or context.get("last_card_title") or "карточка"
-                    lines = [f"Карточка «{base_name}» обновлена."]
-                    if ok_labels:
-                        lines.append(f"Назначены лейблы: {', '.join(ok_labels)}.")
-                    lines.append(f"На доске нет лейблов: {', '.join(missing)}.")
+                    lines: list[str] = []
+                    fl_ok = format_update_card_labels_report_line(ok_labels)
+                    if fl_ok:
+                        lines.append(fl_ok)
+                    lines.append(f"⚠️ На доске нет лейблов: {', '.join(missing)}.")
                     return ActionOutcome(
                         text="\n".join(lines),
                         action=command.action,
                         success=True,
                         card_id=targets[0][0],
                         card_title=command.title or context.get("last_card_title"),
+                        affected_cards=targets,
                         report_lines=lines,
                     )
             if not needs_patch and not command.labels:
@@ -647,17 +1080,20 @@ class ActionExecutor:
 
             detail: list[str] = []
             if command.title is not None and str(command.title).strip():
-                detail.append(f"Новое название: «{command.title.strip()}».")
+                detail.append(f"Переименована карточка: 📋 КАРТОЧКА: «{command.title.strip()}»")
             if command.description is not None:
-                detail.append("Описание карточки обновлено.")
+                db = format_description_block(command.description or "")
+                if db:
+                    detail.append(db)
             if list_id and col_human:
-                detail.append(f"Колонка: «{col_human}».")
+                detail.append(f"📁 КОЛОНКА: {col_human}")
             if command.labels:
-                detail.append(f"Лейблы: {', '.join(command.labels)}.")
+                fl = format_update_card_labels_report_line(list(command.labels))
+                if fl:
+                    detail.append(fl)
 
             if len(targets) > 1:
-                lines = [f"Обновлены карточки ({len(targets)}):"]
-                lines.extend([f"— «{name or 'без названия'}»" for _, name in targets])
+                lines: list[str] = []
                 lines.extend(detail)
                 return ActionOutcome(
                     text="\n".join(lines),
@@ -669,8 +1105,7 @@ class ActionExecutor:
                     affected_cards=targets,
                     report_lines=lines,
                 )
-            one_name = targets[0][1] or context.get("last_card_title") or "карточка"
-            lines = [f"Карточка «{one_name}» обновлена."]
+            lines: list[str] = []
             lines.extend(detail)
             return ActionOutcome(
                 text="\n".join(lines),
@@ -697,8 +1132,7 @@ class ActionExecutor:
             context["last_card_id"] = None
             context["last_card_title"] = None
             if len(targets) > 1:
-                lines = [f"Удалены карточки ({len(targets)}):"]
-                lines.extend([f"— «{name or 'без названия'}»" for _, name in targets])
+                lines = [f"📋 КАРТОЧКА: {name or 'без названия'} (удалена)" for _, name in targets]
                 return ActionOutcome(
                     text="\n".join(lines),
                     action=command.action,
@@ -709,7 +1143,7 @@ class ActionExecutor:
                     report_lines=lines,
                 )
             one_name = targets[0][1] or card_title or "карточка"
-            lines = [f"Удалена карточка «{one_name}»."]
+            lines = [f"📋 КАРТОЧКА: {one_name} (удалена)"]
             return ActionOutcome(
                 text=lines[0],
                 action=command.action,
@@ -728,6 +1162,7 @@ class ActionExecutor:
                     action=command.action,
                     success=False,
                 )
+            card_title = context.get("last_card_title")
             checklist_name = (command.checklist_name or "Checklist").strip() or "Checklist"
             task_list = await self._planka_req.create_task_list(card_id, checklist_name)
             task_list_id = (task_list.get("item") or {}).get("id")
@@ -742,14 +1177,14 @@ class ActionExecutor:
             for item in command.checklist:
                 await self._planka_req.add_task(str(task_list_id), item, False)
             self._remember_card(context, card_id, context.get("last_card_title"))
-            n = len(command.checklist)
-            lines = [f"Создан чек-лист «{checklist_name}».", f"Добавлено пунктов: {n}."]
+            lines = [format_checklist_block(checklist_name, list(command.checklist), completed=None)]
             return ActionOutcome(
-                text="\n".join(lines),
+                text=f"Чек-лист «{checklist_name}» создан.",
                 action=command.action,
                 success=True,
                 card_id=card_id,
-                card_title=context.get("last_card_title"),
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
                 report_lines=lines,
             )
 
@@ -757,6 +1192,7 @@ class ActionExecutor:
             card_id = await self._resolve_card_id(command, context)
             if not card_id:
                 return ActionOutcome(text="Нет карточки для чек-листа.", action=command.action, success=False)
+            card_title = context.get("last_card_title")
             old_name = (command.checklist_name or "").strip()
             new_name = (command.checklist_new_name or "").strip()
             if not old_name or not new_name:
@@ -770,12 +1206,21 @@ class ActionExecutor:
             if not found or not found.get("id"):
                 return ActionOutcome(text=f"Не нашёл чек-лист: {old_name}", action=command.action, success=False, card_id=card_id)
             await self._planka_req.update_task_list(str(found["id"]), new_name)
-            return ActionOutcome(text=f"Чек-лист переименован: {old_name} -> {new_name}", action=command.action, success=True, card_id=card_id)
+            return ActionOutcome(
+                text=f"Чек-лист переименован: {old_name} -> {new_name}",
+                action=command.action,
+                success=True,
+                card_id=card_id,
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
+                report_lines=[f"🗂️ ЧЕК-ЛИСТ: «{old_name}» → «{new_name}»"],
+            )
 
         if command.action == "checklist_remove":
             card_id = await self._resolve_card_id(command, context)
             if not card_id:
                 return ActionOutcome(text="Нет карточки для удаления чек-листа.", action=command.action, success=False)
+            card_title = context.get("last_card_title")
             target_name = (command.checklist_name or "").strip()
             if not target_name:
                 return ActionOutcome(text="Укажите название чек-листа для удаления.", action=command.action, success=False, card_id=card_id)
@@ -783,7 +1228,15 @@ class ActionExecutor:
             if not found or not found.get("id"):
                 return ActionOutcome(text=f"Не нашёл чек-лист: {target_name}", action=command.action, success=False, card_id=card_id)
             await self._planka_req.delete_task_list(str(found["id"]))
-            return ActionOutcome(text=f"Чек-лист удалён: {target_name}", action=command.action, success=True, card_id=card_id)
+            return ActionOutcome(
+                text=f"Чек-лист удалён: {target_name}",
+                action=command.action,
+                success=True,
+                card_id=card_id,
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
+                report_lines=[f"🗂️ ЧЕК-ЛИСТ: «{target_name}» (удалён)"],
+            )
 
         if command.action == "checklist_add_item":
             card_id = await self._resolve_card_id(command, context)
@@ -793,6 +1246,7 @@ class ActionExecutor:
                     action=command.action,
                     success=False,
                 )
+            card_title = context.get("last_card_title")
             item_name = command.checklist_item_name or (command.checklist[0] if command.checklist else None)
             if not item_name:
                 return ActionOutcome(
@@ -816,12 +1270,15 @@ class ActionExecutor:
                 )
             await self._planka_req.add_task(str(tl_id), item_name, False)
             self._remember_card(context, card_id, context.get("last_card_title"))
+            cl_name = (command.checklist_name or "").strip() or "Checklist"
             return ActionOutcome(
                 text=f"Пункт добавлен в чек-лист: {item_name}",
                 action=command.action,
                 success=True,
                 card_id=card_id,
-                card_title=context.get("last_card_title"),
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
+                report_lines=[format_checklist_block(cl_name, [str(item_name)], completed=[False])],
             )
 
         if command.action == "checklist_complete":
@@ -832,6 +1289,7 @@ class ActionExecutor:
                     action=command.action,
                     success=False,
                 )
+            card_title = context.get("last_card_title")
             if not command.checklist_item_name:
                 return ActionOutcome(
                     text="Укажите название пункта (после слова «пункт»).",
@@ -840,11 +1298,7 @@ class ActionExecutor:
                     card_id=card_id,
                     card_title=context.get("last_card_title"),
                 )
-            task = await self._planka_req.find_task_on_card_by_name(card_id, command.checklist_item_name)
-            if task and command.checklist_name:
-                tl = await self._planka_req.find_task_list_on_card_by_name(card_id, command.checklist_name)
-                if not tl or task.get("taskListId") != tl.get("id"):
-                    task = None
+            task = await self._find_task_for_checklist_item(command, card_id)
             if not task:
                 return ActionOutcome(
                     text=f"Не нашёл пункт чек-листа: {command.checklist_item_name}",
@@ -864,12 +1318,16 @@ class ActionExecutor:
                 )
             await self._planka_req.update_task(str(tid), is_completed=True)
             self._remember_card(context, card_id, context.get("last_card_title"))
+            cl_name = (command.checklist_name or "").strip() or "Checklist"
+            item_nm = str(command.checklist_item_name or "")
             return ActionOutcome(
                 text=f"Пункт отмечен выполненным: {command.checklist_item_name}",
                 action=command.action,
                 success=True,
                 card_id=card_id,
-                card_title=context.get("last_card_title"),
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
+                report_lines=[format_checklist_block(cl_name, [item_nm], completed=[True])],
             )
 
         if command.action == "checklist_uncomplete":
@@ -880,6 +1338,7 @@ class ActionExecutor:
                     action=command.action,
                     success=False,
                 )
+            card_title = context.get("last_card_title")
             if not command.checklist_item_name:
                 return ActionOutcome(
                     text="Укажите название пункта (после слова «пункт»).",
@@ -888,11 +1347,7 @@ class ActionExecutor:
                     card_id=card_id,
                     card_title=context.get("last_card_title"),
                 )
-            task = await self._planka_req.find_task_on_card_by_name(card_id, command.checklist_item_name)
-            if task and command.checklist_name:
-                tl = await self._planka_req.find_task_list_on_card_by_name(card_id, command.checklist_name)
-                if not tl or task.get("taskListId") != tl.get("id"):
-                    task = None
+            task = await self._find_task_for_checklist_item(command, card_id)
             if not task:
                 return ActionOutcome(
                     text=f"Не нашёл пункт чек-листа: {command.checklist_item_name}",
@@ -912,12 +1367,16 @@ class ActionExecutor:
                 )
             await self._planka_req.update_task(str(tid), is_completed=False)
             self._remember_card(context, card_id, context.get("last_card_title"))
+            cl_name = (command.checklist_name or "").strip() or "Checklist"
+            item_nm = str(command.checklist_item_name or "")
             return ActionOutcome(
                 text=f"Отметка выполнения снята: {command.checklist_item_name}",
                 action=command.action,
                 success=True,
                 card_id=card_id,
-                card_title=context.get("last_card_title"),
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
+                report_lines=[format_checklist_block(cl_name, [item_nm], completed=[False])],
             )
 
         if command.action == "checklist_delete":
@@ -928,6 +1387,7 @@ class ActionExecutor:
                     action=command.action,
                     success=False,
                 )
+            card_title = context.get("last_card_title")
             if not command.checklist_item_name:
                 return ActionOutcome(
                     text="Укажите название пункта.",
@@ -936,11 +1396,7 @@ class ActionExecutor:
                     card_id=card_id,
                     card_title=context.get("last_card_title"),
                 )
-            task = await self._planka_req.find_task_on_card_by_name(card_id, command.checklist_item_name)
-            if task and command.checklist_name:
-                tl = await self._planka_req.find_task_list_on_card_by_name(card_id, command.checklist_name)
-                if not tl or task.get("taskListId") != tl.get("id"):
-                    task = None
+            task = await self._find_task_for_checklist_item(command, card_id)
             if not task:
                 return ActionOutcome(
                     text=f"Не нашёл пункт: {command.checklist_item_name}",
@@ -960,12 +1416,16 @@ class ActionExecutor:
                 )
             await self._planka_req.delete_task(str(tid))
             self._remember_card(context, card_id, context.get("last_card_title"))
+            cl_name = (command.checklist_name or "").strip() or "Checklist"
+            item_nm = str(command.checklist_item_name or "")
             return ActionOutcome(
                 text=f"Пункт удалён: {command.checklist_item_name}",
                 action=command.action,
                 success=True,
                 card_id=card_id,
-                card_title=context.get("last_card_title"),
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
+                report_lines=[f"🗂️ ЧЕК-ЛИСТ: {cl_name}\n  - ☐ {item_nm} (удалён)"],
             )
 
         if command.action == "checklist_update":
@@ -976,6 +1436,7 @@ class ActionExecutor:
                     action=command.action,
                     success=False,
                 )
+            card_title = context.get("last_card_title")
             if not command.checklist_item_name or not command.checklist_item_new_name:
                 return ActionOutcome(
                     text="Нужны старое и новое название пункта.",
@@ -984,11 +1445,7 @@ class ActionExecutor:
                     card_id=card_id,
                     card_title=context.get("last_card_title"),
                 )
-            task = await self._planka_req.find_task_on_card_by_name(card_id, command.checklist_item_name)
-            if task and command.checklist_name:
-                tl = await self._planka_req.find_task_list_on_card_by_name(card_id, command.checklist_name)
-                if not tl or task.get("taskListId") != tl.get("id"):
-                    task = None
+            task = await self._find_task_for_checklist_item(command, card_id)
             if not task:
                 return ActionOutcome(
                     text=f"Не нашёл пункт: {command.checklist_item_name}",
@@ -1008,12 +1465,16 @@ class ActionExecutor:
                 )
             await self._planka_req.update_task(str(tid), name=command.checklist_item_new_name)
             self._remember_card(context, card_id, context.get("last_card_title"))
+            cl_name = (command.checklist_name or "").strip() or "Checklist"
+            new_nm = str(command.checklist_item_new_name or "")
             return ActionOutcome(
                 text=f"Пункт переименован: {command.checklist_item_new_name}",
                 action=command.action,
                 success=True,
                 card_id=card_id,
-                card_title=context.get("last_card_title"),
+                card_title=card_title,
+                affected_cards=[(card_id, card_title)],
+                report_lines=[format_checklist_block(cl_name, [new_nm], completed=[False])],
             )
 
         return ActionOutcome(

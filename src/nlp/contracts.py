@@ -52,6 +52,7 @@ class ParsedCommand(BaseModel):
     hint: str | None = None
     confidence: float = 0.0
     needs_confirmation: bool = False
+    confirmed: bool = False
     missing_fields: list[str] = Field(default_factory=list)
     operations: list[dict] = Field(default_factory=list)
     llm_reply: str | None = None

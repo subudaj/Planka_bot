@@ -1,12 +1,13 @@
 from typing import Any
 import logging
+import re
 
 from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.ext import ContextTypes
 
 from src.dialog.manager import DialogManager
 from src.dialog.state_store import StateStore
-from src.executor.action_executor import ActionExecutor, ActionOutcome
+from src.executor.action_executor import ActionExecutor, ActionOutcome, ReportEvent
 from src.integrations.forum_topics import (
     backfill_missing_card_topics,
     build_group_setup_instruction_text,
@@ -27,6 +28,12 @@ from src.nlp.contracts import ParsedCommand
 from src.nlp.service import NlpService
 from src.planka.client import PlankaClient
 from src.planka.mappers import normalize_name
+from src.planka.snapshot_render import (
+    append_card_inner_lines,
+    build_task_lists_by_card,
+    build_tasks_index,
+    render_single_card_in_column,
+)
 
 MAIN_SELECT_BUTTON = "📋 Выбрать карточку"
 GROUP_SETUP_BUTTON = "🏢 Как подключить рабочую группу?"
@@ -136,6 +143,27 @@ class BotHandlers:
                     continue
         return False
 
+    def _effective_message_matches_forum_topic(
+        self, update: Update, *, group_id: int, topic_id: int
+    ) -> bool:
+        """Текущее сообщение или сообщение с inline-кнопкой в той же ветке форума (группа + topic_id)."""
+        chat = update.effective_chat
+        msg = update.effective_message
+        if not chat or not msg:
+            return False
+        try:
+            if int(chat.id) != int(group_id):
+                return False
+        except (TypeError, ValueError):
+            return False
+        th = getattr(msg, "message_thread_id", None)
+        if th is None:
+            return False
+        try:
+            return int(th) == int(topic_id)
+        except (TypeError, ValueError):
+            return False
+
     def _card_id_for_topic_thread(self, update: Update, state: dict[str, Any]) -> str | None:
         """Если сообщение в теме форума, привязанной к карточке — вернуть её card_id."""
         chat = update.effective_chat
@@ -187,34 +215,10 @@ class BotHandlers:
             "Для показа или изменения других карточек пишите в general или в тему этой карточки."
         )
 
-    def _blocked_label_board_admin_in_card_topic(self, command: ParsedCommand) -> bool:
-        blocked = {"update_label", "delete_label"}
-        if command.action in blocked:
-            return True
-        if command.action == "multi_action" and command.operations:
-            return any(str(op.get("action") or "") in blocked for op in command.operations)
-        return False
-
-    async def _targets_other_card_in_card_topic(self, command: ParsedCommand, state: dict[str, Any]) -> bool:
-        """
-        Жесткая защита для режима одной карточки:
-        если команда явно целится в другую карточку — блокируем.
-        """
-        current_card_id = str(state.get("current_card_id") or state.get("last_card_id") or "").strip()
-        if not current_card_id:
-            return False
-
-        board_scope = {
-            "create_list",
-            "update_list",
-            "delete_list",
-            "create_label",
-            "update_label",
-            "delete_label",
-            "unknown",
-        }
-        card_scope = {
-            "create_card",
+    @staticmethod
+    def _card_topic_allowed_actions() -> set[str]:
+        return {
+            "show_card",
             "update_card",
             "move_card",
             "delete_card",
@@ -231,50 +235,105 @@ class BotHandlers:
             "checklist_uncomplete",
         }
 
-        async def _command_hits_other(cmd: ParsedCommand, inherited_titles: list[str] | None = None) -> bool:
-            action = str(cmd.action or "")
-            if action in board_scope:
-                return False
-            if action == "show_card":
-                return False
-            if action == "multi_action":
-                parent_titles = list(cmd.card_titles or [])
-                if not parent_titles and cmd.card_title:
-                    parent_titles = [cmd.card_title]
-                for raw_op in cmd.operations or []:
-                    try:
-                        op = ParsedCommand.model_validate(raw_op)
-                    except Exception:
-                        continue
-                    if not op.card_titles and not op.card_title and parent_titles:
-                        op.card_titles = list(parent_titles)
-                    if await _command_hits_other(op, parent_titles):
-                        return True
-                return False
-            if action not in card_scope:
-                return False
-            if action == "create_card":
-                return True
+    @staticmethod
+    def _card_topic_blocked_board_actions() -> set[str]:
+        return {
+            "create_card",
+            "create_list",
+            "update_list",
+            "delete_list",
+            "create_label",
+            "update_label",
+            "delete_label",
+        }
 
-            explicit_titles = list(cmd.card_titles or [])
-            if not explicit_titles and cmd.card_title:
-                explicit_titles = [cmd.card_title]
-            if not explicit_titles and inherited_titles:
-                explicit_titles = list(inherited_titles)
-            if not explicit_titles:
-                return False
+    def _card_topic_general_only_message(self) -> str:
+        return "Это изменение касается не только текущей карточки. Для такого действия перейдите в general тему."
 
-            pl = self._planka_for_state(state)
-            for title in explicit_titles:
-                found = await pl.find_card_by_title(str(title))
-                if not found:
+    def _normalize_card_topic_single_command(
+        self,
+        command: ParsedCommand,
+        *,
+        current_title: str,
+    ) -> tuple[ParsedCommand | None, str | None]:
+        action = str(command.action or "")
+        allowed = self._card_topic_allowed_actions()
+        blocked_board = self._card_topic_blocked_board_actions()
+        current_norm = normalize_name(current_title)
+
+        if action in blocked_board:
+            return None, self._card_topic_general_only_message()
+        if action not in allowed:
+            if action == "unknown":
+                return command, None
+            return None, self._card_topic_general_only_message()
+
+        explicit_titles = [str(t).strip() for t in list(command.card_titles or []) if str(t).strip()]
+        if not explicit_titles and command.card_title:
+            title = str(command.card_title).strip()
+            if title:
+                explicit_titles = [title]
+
+        if explicit_titles:
+            if len(explicit_titles) > 1:
+                return None, self._other_card_topic_refusal_message(current_title)
+            if normalize_name(explicit_titles[0]) != current_norm:
+                return None, self._other_card_topic_refusal_message(current_title)
+
+        # In card topic mode all card-scoped actions should explicitly target current card.
+        if action != "show_card" or not explicit_titles:
+            command.card_title = current_title
+            command.card_titles = [current_title]
+        else:
+            command.card_title = current_title
+            command.card_titles = [current_title]
+        return command, None
+
+    def _enforce_card_topic_policy(
+        self,
+        command: ParsedCommand,
+        state: dict[str, Any],
+    ) -> tuple[ParsedCommand | None, str | None]:
+        current_title = str(state.get("last_card_title") or "").strip()
+        if not current_title:
+            return None, "Не удалось определить текущую карточку темы. Откройте карточку заново."
+
+        work = command.model_copy(deep=True)
+        if work.action == "multi_action" or work.operations:
+            normalized_ops: list[dict[str, Any]] = []
+            for raw_op in work.operations or []:
+                try:
+                    op = ParsedCommand.model_validate(raw_op)
+                except Exception:
                     continue
-                found_id = str(found.get("id") or "").strip()
-                if found_id and found_id != current_card_id:
-                    return True
-            return False
+                normalized_op, error = self._normalize_card_topic_single_command(
+                    op,
+                    current_title=current_title,
+                )
+                if error:
+                    return None, error
+                if normalized_op:
+                    normalized_ops.append(normalized_op.model_dump(exclude_none=True))
+            work.operations = normalized_ops
+            if work.action not in {"multi_action", "unknown"}:
+                normalized_root, error = self._normalize_card_topic_single_command(
+                    work,
+                    current_title=current_title,
+                )
+                if error:
+                    return None, error
+                if normalized_root:
+                    normalized_root.operations = normalized_ops
+                    work = normalized_root
+            return work, None
 
-        return await _command_hits_other(command)
+        normalized, error = self._normalize_card_topic_single_command(
+            work,
+            current_title=current_title,
+        )
+        if error:
+            return None, error
+        return normalized, None
 
     def _reply_markup_for_chat(self, update: Update, state: dict[str, Any]) -> ReplyKeyboardMarkup | ReplyKeyboardRemove:
         if self._is_in_saved_card_topic(update, state):
@@ -499,10 +558,35 @@ class BotHandlers:
             [[InlineKeyboardButton("Покажи карточку", callback_data=f"show_card:{card_id}")]]
         )
 
+    def _executor_success_reply_markup(
+        self, update: Update, state: dict[str, Any], outcome: ActionOutcome
+    ) -> ReplyKeyboardMarkup | ReplyKeyboardRemove | InlineKeyboardMarkup:
+        """Клавиатура под итоговым отчётом после успешного исполнения (в теме карточки — кнопка «Покажи карточку»)."""
+        if self._is_in_saved_card_topic(update, state):
+            cid = str(outcome.card_id or "").strip()
+            if not cid and outcome.affected_cards:
+                cid = str(outcome.affected_cards[0][0] or "").strip()
+            if cid:
+                return self._card_view_button(cid)
+            return ReplyKeyboardRemove()
+        if outcome.action == "create_card" and len(outcome.affected_cards) == 1 and outcome.card_id:
+            return self._card_view_button(outcome.card_id)
+        return self._reply_markup_for_chat(update, state)
+
     async def _build_card_snapshot_text(self, card_id: str, state: dict[str, Any]) -> str:
         pl = self._planka_for_state(state)
         card_resp = await pl.get_card(card_id)
         card = card_resp.get("item", {})
+        included_card = card_resp.get("included", {}) or {}
+        task_lists_raw = included_card.get("taskLists", [])
+        tasks_raw = included_card.get("tasks", [])
+        task_lists = task_lists_raw if isinstance(task_lists_raw, list) else []
+        tasks = tasks_raw if isinstance(tasks_raw, list) else []
+        if not task_lists:
+            task_lists = await pl.get_task_lists_for_card(str(card_id))
+        if not tasks:
+            tasks = await pl.get_card_tasks(str(card_id))
+
         board = await pl.get_board_context()
         included = board.get("included", {})
         lists = included.get("lists", []) if isinstance(included.get("lists", []), list) else []
@@ -522,67 +606,676 @@ class BotHandlers:
             if lid and name:
                 labels_by_id[str(lid)] = str(name)
         card_label_names: list[str] = []
+        cid_key = str(card_id)
         for pair in card_labels:
-            if pair.get("cardId") != card_id:
+            if str(pair.get("cardId") or "") != cid_key:
                 continue
             label_name = labels_by_id.get(str(pair.get("labelId") or ""))
             if label_name:
                 card_label_names.append(label_name)
 
-        tasks = await pl.get_card_tasks(card_id)
         actions = await pl.get_card_actions(card_id)
         comments = [a for a in actions if a.get("type") == "commentCard"][-3:]
+        comment_rows: list[str] = []
+        for row in comments:
+            text = str((row.get("data") or {}).get("text") or "").strip()
+            if text:
+                comment_rows.append(" ".join(text.split()))
 
-        lines = ["┌─ 📌 Карточка"]
-        title = str(card.get("name") or "").strip()
-        if title:
-            lines.append(f"│ 🏷️ Название: {title}")
-        if list_name:
-            lines.append(f"│ 📂 Колонка: {list_name}")
-        description = str(card.get("description") or "").strip()
-        if description:
-            lines.append(f"│ 📝 Описание: {' '.join(description.split())}")
-        if card_label_names:
-            labels_line = ", ".join(sorted(set(card_label_names), key=str.lower))
-            lines.append(f"│ 🏷️ Лейблы: {labels_line}")
-        if tasks:
-            lines.append("│ ✅ Чек-лист:")
-            for task in tasks:
-                mark = "x" if task.get("isCompleted") else " "
-                task_name = str(task.get("name") or "Без названия")
-                lines.append(f"│   🔹 [{mark}] {task_name}")
-        if comments:
-            lines.append("│ 💬 Комментарии:")
-            for row in comments:
-                text = str((row.get("data") or {}).get("text") or "").strip()
-                if text:
-                    lines.append(f"│   🔹 {text}")
-        lines.append("└─")
-        return "\n".join(lines)
+        return render_single_card_in_column(
+            list_name=list_name or "Список",
+            card=card if isinstance(card, dict) else {},
+            card_label_names=card_label_names,
+            task_lists=task_lists,
+            tasks=tasks,
+            comments_rows=comment_rows,
+        )
 
     def _topic_report_text(self, outcome: ActionOutcome, card_title: str | None) -> str:
-        title = card_title or "карточка"
-        if outcome.action == "move_card":
-            tail = ""
-            marker = "в колонку:"
-            if marker in outcome.text:
-                tail = outcome.text.split(marker, 1)[1].strip()
-            if tail:
-                return f"Перемещена в колонку «{tail}»."
-            return "Карточка перемещена."
-        if outcome.action == "update_card":
-            return "Карточка обновлена."
-        if outcome.action == "delete_card":
-            return "Карточка удалена."
-        if outcome.action == "add_comment":
-            return "Комментарий добавлен."
-        if outcome.action == "update_comment":
-            return "Комментарий обновлен."
-        if outcome.action == "delete_comment":
-            return "Комментарий удален."
-        if outcome.action.startswith("checklist_"):
-            return outcome.text
-        return f"Обновление по карточке «{title}»: {outcome.text}"
+        return self._build_executor_report(
+            state={},
+            outcome=outcome,
+            notify_status="skip",
+            include_links=False,
+            forced_card_title=card_title,
+        )
+
+    async def _build_board_context_for_delete(
+        self,
+        command: "ParsedCommand",
+        state: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Build board_context dict for DialogManager when handling destructive commands.
+        Scans both the root command and all operations in a packet.
+        """
+        from src.dialog.manager import _collect_destructive_ops  # local import to avoid cycles
+
+        destructive_ops = _collect_destructive_ops(command)
+        if not destructive_ops:
+            return {}
+
+        pl = self._planka_for_state(state)
+        ctx: dict[str, Any] = {}
+
+        try:
+            # Resolve board data once (used for label lookups)
+            board_cache: dict | None = None
+
+            for op in destructive_ops:
+                if op.action == "delete_list":
+                    col_name = (op.list_name or op.column or "").strip()
+                    if col_name and "column_card_count" not in ctx:
+                        list_id = await pl.resolve_list_id_by_name(col_name)
+                        if list_id:
+                            cards = await pl.get_cards_for_list(str(list_id))
+                            ctx["column_card_count"] = len(cards)
+                            ctx["column_card_names"] = [
+                                str(c.get("name") or "") for c in cards if c.get("name")
+                            ]
+
+                elif op.action == "delete_label":
+                    lbl_name = (op.label_name or op.title or "").strip()
+                    if lbl_name and "cards_with_label" not in ctx:
+                        found = await pl.find_label_by_name(lbl_name)
+                        if found and found.get("id"):
+                            label_id = str(found["id"])
+                            if board_cache is None:
+                                board_cache = await pl.get_board_context()
+                            included = board_cache.get("included", {})
+                            card_labels = included.get("cardLabels", [])
+                            cards_map: dict[str, str] = {
+                                str(c.get("id")): str(c.get("name") or "")
+                                for c in included.get("cards", [])
+                                if c.get("id")
+                            }
+                            affected: list[str] = []
+                            seen_ids: set[str] = set()
+                            for cl in card_labels:
+                                if str(cl.get("labelId")) == label_id:
+                                    cid = str(cl.get("cardId") or "")
+                                    if cid and cid not in seen_ids:
+                                        seen_ids.add(cid)
+                                        name = cards_map.get(cid, "")
+                                        if name:
+                                            affected.append(name)
+                            ctx["cards_with_label"] = affected
+        except Exception:
+            pass
+        return ctx
+
+    @staticmethod
+    def _report_section_title(section: str) -> str:
+        mapping = {
+            "created": "🆕 Создано:",
+            "added": "➕ Добавлено:",
+            "removed": "➖ Удалено:",
+            "renamed": "✏️ Переименовано:",
+            "changed": "📝 Изменено:",
+            "moved": "🧭 Перемещено:",
+        }
+        return mapping.get(section, "📝 Изменено:")
+
+    @staticmethod
+    def _section_order() -> list[str]:
+        return ["created", "added", "removed", "renamed", "changed", "moved"]
+
+    @staticmethod
+    def _board_entity_rank(entity: str) -> int:
+        if entity == "board_label":
+            return 0
+        if entity == "board_column":
+            return 1
+        return 9
+
+    @staticmethod
+    def _card_key_for_event(event: ReportEvent) -> str:
+        if event.card_id:
+            return f"id:{event.card_id}"
+        if event.card_title:
+            return f"title:{event.card_title}"
+        return "card:unknown"
+
+    def _filtered_events_for_report(
+        self,
+        outcome: ActionOutcome,
+        *,
+        forced_card_title: str | None = None,
+    ) -> list[ReportEvent]:
+        events = list(outcome.report_events or [])
+        if forced_card_title:
+            filtered: list[ReportEvent] = []
+            for ev in events:
+                if ev.scope == "board":
+                    filtered.append(ev)
+                    continue
+                title = str(ev.card_title or "").strip()
+                if title == str(forced_card_title).strip():
+                    filtered.append(ev)
+            if filtered:
+                return filtered
+        return events
+
+    @staticmethod
+    def _merge_checklist_completions(bucket: list[ReportEvent]) -> list[ReportEvent]:
+        """
+        Задумка: если в одном запуске создали чек-лист и сразу отметили в нём пункты,
+        не дублировать один и тот же чек-лист в «добавлено» и отдельно в «изменено» —
+        показываем один блок «добавлено» с уже проставленными ✅.
+
+        Если галочки относятся к другому чек-листу (другое имя в строке «🗂️ ЧЕК-ЛИСТ: …»),
+        или среди отмеченных есть пункты, которых нет в только что добавленном списке,
+        это разные объекты / неполное совпадение — события «изменено» не сливаем и не скрываем.
+        """
+        from dataclasses import replace as dc_replace
+
+        def _checklist_title_from_lines(lines: list[str]) -> str | None:
+            for raw in lines:
+                s = str(raw or "").strip()
+                if s.startswith("🗂️ ЧЕК-ЛИСТ:"):
+                    return s.split(":", 1)[1].strip() or None
+            return None
+
+        def _completed_item_names(lines: list[str]) -> set[str]:
+            out: set[str] = set()
+            for raw in lines:
+                s = str(raw or "").strip()
+                if s.startswith("- ✅ "):
+                    out.add(s[len("- ✅ "):].strip())
+                elif s.startswith("✅ "):
+                    out.add(s[len("✅ "):].strip())
+            return out
+
+        def _item_names_in_checklist_block(lines: list[str]) -> set[str]:
+            names: set[str] = set()
+            for raw in lines:
+                s = str(raw or "").strip()
+                for prefix in ("- ☐ ", "- ✅ "):
+                    if s.startswith(prefix):
+                        names.add(s[len(prefix):].strip())
+            return names
+
+        added_evs = [ev for ev in bucket if ev.section == "added" and ev.entity == "checklist"]
+        if not added_evs:
+            return bucket
+
+        added_by_key: dict[str, ReportEvent] = {}
+        for ev in added_evs:
+            title = _checklist_title_from_lines(ev.lines)
+            if not title:
+                continue
+            key = normalize_name(title)
+            if key and key not in added_by_key:
+                added_by_key[key] = ev
+
+        if not added_by_key:
+            return bucket
+
+        changed_evs = [ev for ev in bucket if ev.section == "changed" and ev.entity == "checklist"]
+        if not changed_evs:
+            return bucket
+
+        # Имена пунктов, которые можно «вплавить» в добавленный блок: только из changed,
+        # у которых то же имя чек-листа (после normalize_name), и каждый такой пункт
+        # есть среди строк добавленного блока; иначе changed оставляем целиком.
+        items_to_merge: dict[str, set[str]] = {}
+        drop_ids: set[int] = set()
+        for ch in changed_evs:
+            ch_title = _checklist_title_from_lines(ch.lines)
+            if not ch_title:
+                continue
+            ck = normalize_name(ch_title)
+            target_added = added_by_key.get(ck)
+            if not target_added:
+                continue
+            completed = _completed_item_names(ch.lines)
+            if not completed:
+                continue
+            allowed = _item_names_in_checklist_block(target_added.lines)
+            if not completed <= allowed:
+                continue
+            items_to_merge.setdefault(ck, set()).update(completed)
+            drop_ids.add(id(ch))
+
+        if not drop_ids:
+            return bucket
+
+        result: list[ReportEvent] = []
+        for ev in bucket:
+            if id(ev) in drop_ids:
+                continue
+            if ev.section == "added" and ev.entity == "checklist":
+                title = _checklist_title_from_lines(ev.lines)
+                key = normalize_name(title or "")
+                extra = items_to_merge.get(key) or set()
+                if extra:
+                    new_lines: list[str] = []
+                    for line in ev.lines:
+                        if line.startswith("- ☐ "):
+                            item_name = line[len("- ☐ "):].strip()
+                            new_lines.append(
+                                f"- ✅ {item_name}" if item_name in extra else line
+                            )
+                        else:
+                            new_lines.append(line)
+                    result.append(dc_replace(ev, lines=new_lines))
+                    continue
+            result.append(ev)
+        return result
+
+    def _render_events_hierarchical(
+        self,
+        events: list[ReportEvent],
+        *,
+        topic_notes: dict[str, list[str]] | None = None,
+    ) -> list[str]:
+        out: list[str] = ["✅ Сделано:"]
+        if not events:
+            out.append("  Изменений нет.")
+            return out
+
+        notes_by_card = topic_notes or {}
+        sections = self._section_order()
+
+        board_events = [ev for ev in events if ev.scope == "board"]
+        all_card_events = [ev for ev in events if ev.scope == "card"]
+
+        # Group ALL card events by card key, preserving first-appearance order
+        card_order: list[str] = []
+        by_card: dict[str, list[ReportEvent]] = {}
+        for ev in all_card_events:
+            key = self._card_key_for_event(ev)
+            if key not in by_card:
+                by_card[key] = []
+                card_order.append(key)
+            by_card[key].append(ev)
+
+        # Determine the "primary" section for each card (what kind of change defines this card)
+        def _primary_section(key: str) -> str:
+            bucket = by_card[key]
+            if any(ev.section == "created" and ev.entity == "card" for ev in bucket):
+                return "created"
+            if any(ev.section == "removed" and ev.entity == "card" for ev in bucket):
+                return "removed"
+            if any(ev.section == "moved" and ev.entity == "card_move" for ev in bucket):
+                return "moved"
+            for sec in sections:
+                if any(ev.section == sec for ev in bucket):
+                    return sec
+            return bucket[0].section
+
+        card_primary = {k: _primary_section(k) for k in card_order}
+        noted_cards: set[str] = set()
+
+        for section in sections:
+            board_sec = sorted(
+                [ev for ev in board_events if ev.section == section],
+                key=lambda e: self._board_entity_rank(e.entity),
+            )
+            cards_in_sec = [k for k in card_order if card_primary[k] == section]
+
+            if not board_sec and not cards_in_sec:
+                continue
+
+            # Заголовок секции до строк доски; для одних только карточек — сначала карточка, потом один
+            # заголовок секции (➕ Добавлено и т.д.), без дубля «секция → карточка → та же секция».
+            only_cards_in_section = bool(cards_in_sec) and not board_sec
+            if not only_cards_in_section:
+                out.append(f"  {self._report_section_title(section)}")
+
+            # Board events first
+            for ev in board_sec:
+                prefix = "❌ " if not ev.success else ""
+                for line in ev.lines:
+                    out.append(f"    {prefix}{line}")
+                if ev.error and not ev.success and ev.error not in " ".join(ev.lines):
+                    out.append(f"    Причина: {ev.error}")
+
+            if board_sec and cards_in_sec:
+                out.append("")
+
+            # Card blocks — one complete block per card
+            skip_entities = {"card", "card_column", "card_move"}
+            for cidx, card_key in enumerate(cards_in_sec):
+                if cidx > 0:
+                    out.append("")
+                bucket = self._merge_checklist_completions(by_card[card_key])
+                title = str(
+                    next((ev.card_title for ev in bucket if ev.card_title), "Без названия")
+                ).strip()
+
+                # Card header
+                if section == "created":
+                    out.append(f"    📋 НОВАЯ КАРТОЧКА: {title}")
+                elif section == "removed":
+                    out.append(f"    📋 КАРТОЧКА: {title} (удалена)")
+                else:
+                    out.append(f"    📋 КАРТОЧКА: {title}")
+
+                # Column line for created or moved cards
+                if section in {"created", "moved"}:
+                    for ev in bucket:
+                        if ev.entity not in {"card_column", "card_move"}:
+                            continue
+                        for line in ev.lines:
+                            if line.startswith("📁 КОЛОНКА:"):
+                                col_name = line[len("📁 КОЛОНКА:"):].strip()
+                                out.append(f"      📁 (КОЛОНКА: {col_name})")
+
+                # События основной секции карточки (та же, что снаружи для этого блока) — заголовок сразу под карточкой
+                primary_evs = [
+                    ev
+                    for ev in bucket
+                    if ev.section == section and ev.entity not in skip_entities
+                ]
+                if primary_evs:
+                    out.append(f"    {self._report_section_title(section)}")
+                    for ev in primary_evs:
+                        prefix = "❌ " if not ev.success else ""
+                        for line in ev.lines:
+                            if not line.startswith("📋 КАРТОЧКА:"):
+                                out.append(f"      {prefix}{line}")
+                        if ev.error and not ev.success and ev.error not in " ".join(ev.lines):
+                            out.append(f"      Причина: {ev.error}")
+
+                # Остальные подсекции внутри карточки
+                for sub_section in sections:
+                    if sub_section == section:
+                        continue
+                    sub_evs = [
+                        ev
+                        for ev in bucket
+                        if ev.section == sub_section and ev.entity not in skip_entities
+                    ]
+                    if not sub_evs:
+                        continue
+                    out.append(f"    {self._report_section_title(sub_section)}")
+                    for ev in sub_evs:
+                        prefix = "❌ " if not ev.success else ""
+                        for line in ev.lines:
+                            if not line.startswith("📋 КАРТОЧКА:"):
+                                out.append(f"      {prefix}{line}")
+                        if ev.error and not ev.success and ev.error not in " ".join(ev.lines):
+                            out.append(f"      Причина: {ev.error}")
+
+                # Error events for card-level failed actions
+                for ev in bucket:
+                    if not ev.success and ev.entity in skip_entities:
+                        for line in ev.lines:
+                            if not line.startswith("📋 КАРТОЧКА:"):
+                                out.append(f"    ❌ {line}")
+                        if ev.error and ev.error not in " ".join(ev.lines):
+                            out.append(f"    Причина: {ev.error}")
+
+                # Topic notes at the very end of this card's block
+                if card_key not in noted_cards:
+                    for note in notes_by_card.get(card_key, []):
+                        out.append(f"    {note}")
+                    noted_cards.add(card_key)
+
+            while out and out[-1] == "":
+                out.pop()
+
+        return out
+
+    @staticmethod
+    def _sort_created_rows(rows: list[str]) -> list[str]:
+        """Лейбл доски → колонка доски → карточка → прочее внутри «Создано»."""
+
+        def key(line: str) -> tuple[int, str]:
+            low = line.lower()
+            if "лейблы доски" in low and "уже есть" not in low and "→" not in line:
+                return (0, line)
+            if "добавлена колонка на доске" in low:
+                return (1, line)
+            if line.startswith("📁 КОЛОНКА:") and "уже есть" not in low and "→" not in line:
+                return (2, line)
+            if "создана карточка" in low:
+                return (3, line)
+            return (4, line)
+
+        return sorted(rows, key=key)
+
+    @staticmethod
+    def _report_line_starts_new_section(cleaned: str) -> bool:
+        """Начало нового логического блока (конец тела описания/комментария/чек-листа)."""
+        if cleaned.startswith(
+            (
+                "📝 Описание:",
+                "💬 КОММЕНТАРИИ:",
+                "🗂️ ЧЕК-ЛИСТ:",
+                "🏷️ ЛЕЙБЛЫ ДОСКИ",
+                "🏷️ Лейблы:",
+                "📁 КОЛОНКА:",
+                "📂 В Столбце:",
+                "📋 КАРТОЧКА:",
+                "Изменённый список лейблов:",
+                "Добавлена колонка",
+            )
+        ):
+            return True
+        low = cleaned.lower()
+        if cleaned.startswith("Создана карточка") or cleaned.startswith("Переименована"):
+            return True
+        if cleaned.startswith("🏷️ ") and "лейблы доски" in low:
+            return True
+        return False
+
+    def _classify_change_rows(self, rows: list[str]) -> dict[str, list[str]]:
+        sections: dict[str, list[str]] = {
+            "added": [],
+            "removed": [],
+            "created": [],
+            "moved": [],
+            "renamed": [],
+            "changed": [],
+            "other": [],
+        }
+        flat = self._flatten_executor_report_body([str(r or "") for r in rows])
+        ctx: str | None = None  # "desc" | "comments" | "checklist_body" | "checklist_rename_or_del"
+
+        def _flush_ctx(line: str) -> None:
+            nonlocal ctx
+            if ctx and self._report_line_starts_new_section(line):
+                ctx = None
+
+        for cleaned in flat:
+            if not cleaned:
+                continue
+            lower = cleaned.lower()
+            _flush_ctx(cleaned)
+
+            if ctx == "desc":
+                sections["changed"].append(cleaned)
+                continue
+            if ctx == "comments":
+                sections["changed"].append(cleaned)
+                continue
+            if ctx == "checklist_body":
+                if cleaned.startswith("  -") or cleaned.lstrip().startswith("-"):
+                    if "(удалён)" in lower or "(удален)" in lower:
+                        sections["removed"].append(cleaned)
+                    elif "✅" in cleaned:
+                        sections["changed"].append(cleaned)
+                    else:
+                        sections["added"].append(cleaned)
+                    continue
+                ctx = None
+
+            if cleaned.startswith("Изменённый список лейблов:"):
+                sections["changed"].append(cleaned)
+                continue
+            if "карточка «" in lower and "обновлен" in lower:
+                continue
+
+            if "→" in cleaned:
+                if cleaned.startswith("💬") or "комментарии" in lower:
+                    sections["changed"].append(cleaned)
+                    continue
+                if "🗂️ чек-лист" in lower:
+                    sections["renamed"].append(cleaned)
+                    continue
+                if "лейблы доски" in lower:
+                    sections["renamed"].append(cleaned)
+                    continue
+                if cleaned.startswith("📁 КОЛОНКА:"):
+                    sections["renamed"].append(cleaned)
+                    continue
+                if "переименована карточка" in lower:
+                    sections["renamed"].append(cleaned)
+                    continue
+                if cleaned.lstrip().startswith(("-", "•", "·")):
+                    sections["changed"].append(cleaned)
+                    continue
+                sections["renamed"].append(cleaned)
+                continue
+
+            if cleaned.startswith("Добавлена колонка на доске"):
+                sections["created"].append(cleaned)
+                continue
+
+            if cleaned.startswith("📁 КОЛОНКА:") and "→" not in cleaned:
+                rest = cleaned[len("📁 КОЛОНКА:") :].strip()
+                if re.fullmatch(r"«[^»]+»\.?", rest) and "уже есть" not in lower:
+                    sections["removed"].append(cleaned)
+                    continue
+                if re.fullmatch(r"«[^»]+»\.?", rest) or "уже есть" in lower:
+                    sections["other"].append(cleaned)
+                    continue
+                sections["created"].append(cleaned)
+                continue
+            if cleaned.startswith("📂 В Столбце:"):
+                sections["created"].append(cleaned)
+                continue
+
+            if cleaned.startswith("🏷️ ЛЕЙБЛЫ ДОСКИ"):
+                if "удалён" in lower or "удален" in lower:
+                    sections["removed"].append(cleaned)
+                elif "уже есть" in lower:
+                    sections["other"].append(cleaned)
+                else:
+                    sections["created"].append(cleaned)
+                continue
+
+            if cleaned.startswith("📝 Описание:"):
+                sections["changed"].append(cleaned)
+                ctx = "desc"
+                continue
+
+            if cleaned.startswith("💬 КОММЕНТАРИИ:"):
+                sections["changed"].append(cleaned)
+                ctx = "comments"
+                continue
+
+            if cleaned.startswith("🗂️ ЧЕК-ЛИСТ:"):
+                if "удалён" in lower or "удален" in lower:
+                    sections["removed"].append(cleaned)
+                elif "→" in cleaned:
+                    sections["renamed"].append(cleaned)
+                else:
+                    sections["added"].append(cleaned)
+                    ctx = "checklist_body"
+                continue
+
+            if cleaned.startswith("🏷️ Лейблы:") and "лейблы доски" not in lower:
+                sections["added"].append(cleaned)
+                continue
+
+            if any(x in lower for x in ("создан", "добавлен новый лейбл", "добавлен новый список")):
+                sections["created"].append(cleaned)
+            elif "перемещ" in lower:
+                sections["moved"].append(cleaned)
+            elif any(x in lower for x in ("переимен", "новое название")):
+                sections["renamed"].append(cleaned)
+            elif any(x in lower for x in ("удален", "удалён", "снята", "не нашёл")):
+                sections["removed"].append(cleaned)
+            elif any(
+                x in lower
+                for x in ("добавлен", "добавлено", "назначены лейблы", "лейблы:", "чек-лист", "пункт отмечен")
+            ):
+                sections["added"].append(cleaned)
+            else:
+                sections["other"].append(cleaned)
+        return sections
+
+    def _emit_executor_report_sections(
+        self,
+        lines: list[str],
+        sections: dict[str, list[str]],
+        *,
+        indent: str,
+        with_other_dash: bool = True,
+    ) -> None:
+        """Порядок: Создано → Добавлено → Удалено → Переименовано → Изменено → Перемещено → прочее."""
+        child = f"{indent}  "
+        created_sorted = self._sort_created_rows([x for x in sections["created"] if self._format_change_row(x)])
+        if created_sorted:
+            lines.append(f"{indent}🆕 Создано:")
+            for x in created_sorted:
+                fmt = self._format_change_row(x)
+                if fmt:
+                    for part in fmt.splitlines():
+                        st = part.strip()
+                        if st:
+                            lines.append(f"{child}{st}")
+
+        def _emit_block(title: str, key: str) -> None:
+            vals = [self._format_change_row(x) for x in sections[key] if self._format_change_row(x)]
+            if not vals:
+                return
+            lines.append(f"{indent}{title}")
+            for x in vals:
+                for part in x.splitlines():
+                    st = part.strip()
+                    if st:
+                        lines.append(f"{child}{st}")
+
+        _emit_block("➕ Добавлено:", "added")
+        _emit_block("➖ Удалено:", "removed")
+        _emit_block("✏️ Переименовано:", "renamed")
+        _emit_block("📝 Изменено:", "changed")
+        _emit_block("🧭 Перемещено:", "moved")
+
+        for row in sections["other"]:
+            formatted = self._format_change_row(row)
+            if not formatted:
+                continue
+            for part in formatted.splitlines():
+                st = part.strip()
+                if not st:
+                    continue
+                if with_other_dash:
+                    lines.append(f"{indent}— {st}")
+                else:
+                    lines.append(f"{indent}{st}")
+
+    def _format_change_row(self, row: str) -> str:
+        cleaned = str(row or "").strip()
+        if not cleaned:
+            return ""
+        lower = cleaned.lower()
+        if cleaned.startswith(("🏷️", "📝", "💬", "🗂️", "📂", "📁", "📋", "➕", "➖", "🧭", "✏️", "🆕")):
+            return cleaned
+        if "лейбл" in lower:
+            return f"🏷️ {cleaned}"
+        if "комментар" in lower:
+            return f"💬 {cleaned}"
+        if "чек-лист" in lower or "пункт" in lower:
+            return f"🗂️ {cleaned}"
+        if "описан" in lower:
+            return f"📝 {cleaned}"
+        if "колонк" in lower or "столб" in lower or "перемещ" in lower:
+            return f"🧭 {cleaned}"
+        if "переимен" in lower or "новое название" in lower:
+            return f"✏️ {cleaned}"
+        if "создан" in lower:
+            if cleaned.startswith("🆕") or cleaned.lower().startswith("создана карточка"):
+                return cleaned
+            return f"🆕 {cleaned}"
+        if "удален" in lower or "удалён" in lower or "снята" in lower:
+            return f"➖ {cleaned}"
+        if "добавлен" in lower or "добавлено" in lower:
+            return f"➕ {cleaned}"
+        return cleaned
 
     def _notify_suffix(self, outcome: ActionOutcome, notify_status: str) -> str:
         if outcome.action == "create_card":
@@ -607,31 +1300,119 @@ class BotHandlers:
                 links.append(routing.topic_url)
         return links
 
+    @staticmethod
+    def _flatten_executor_report_body(body: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in body:
+            for line in str(raw).splitlines():
+                s = line.strip()
+                if s:
+                    out.append(s)
+        return out
+
+    @staticmethod
+    def _split_board_card_chunks_and_tail(flat: list[str]) -> tuple[list[str], list[list[str]], list[str]]:
+        """Доска до первой «Создана карточка», затем блоки по одной карточке, затем хвост (update_card и т.д.)."""
+        board: list[str] = []
+        i = 0
+        while i < len(flat) and not flat[i].startswith("Создана карточка"):
+            board.append(flat[i])
+            i += 1
+        card_chunks: list[list[str]] = []
+        while i < len(flat):
+            if flat[i].startswith("Создана карточка"):
+                chunk: list[str] = []
+                while i < len(flat):
+                    if flat[i].startswith("Создана карточка") and chunk:
+                        break
+                    chunk.append(flat[i])
+                    i += 1
+                card_chunks.append(chunk)
+                continue
+            break
+        tail = flat[i:]
+        return board, card_chunks, tail
+
+    def _try_restructure_multi_card_report(
+        self,
+        *,
+        outcome: ActionOutcome,
+        body: list[str],
+        extra_rows: list[str],
+        targets: list[tuple[str, str | None]],
+        topic_links: list[str],
+    ) -> list[str] | None:
+        """
+        Читабельный отчёт для multi_action с несколькими карточками: доска (секции),
+        затем по каждой карточке те же разделы «Создано / Добавлено / …», затем notify и тема.
+        """
+        if str(outcome.action or "") != "multi_action" or len(targets) < 2:
+            return None
+        flat = self._flatten_executor_report_body(body)
+        if not any(s.startswith("Создана карточка") for s in flat):
+            return None
+        board, card_chunks, tail = self._split_board_card_chunks_and_tail(flat)
+        label_lines = [ln for ln in tail if ln.startswith("Изменённый список лейблов:")]
+        tail_rest = [ln for ln in tail if ln not in label_lines]
+
+        out: list[str] = []
+        if board:
+            self._emit_executor_report_sections(
+                out, self._classify_change_rows(board), indent="    ", with_other_dash=True
+            )
+        if board and card_chunks:
+            out.append("")
+
+        n_cards = len(targets)
+        for idx in range(n_cards):
+            if idx > 0:
+                out.append("")
+            chunk = card_chunks[idx] if idx < len(card_chunks) else []
+            ttl = str(targets[idx][1] or "").strip() or "Без названия"
+            rows_for_card: list[str] = list(chunk)
+            if idx < len(label_lines):
+                rows_for_card.append(label_lines[idx])
+            sec = self._classify_change_rows(rows_for_card)
+            if not chunk:
+                out.append(f"    📋 КАРТОЧКА: {ttl}")
+            self._emit_executor_report_sections(
+                out, sec, indent="      ", with_other_dash=True
+            )
+            if idx < len(extra_rows):
+                for part in str(extra_rows[idx]).splitlines():
+                    st = part.strip()
+                    if st:
+                        fmt = self._format_change_row(st) or st
+                        for ln in fmt.splitlines():
+                            s2 = ln.strip()
+                            if s2:
+                                out.append(f"      {s2}")
+            if idx < len(topic_links):
+                out.append(f"      Тема: {topic_links[idx]}")
+
+        if tail_rest:
+            out.append("")
+            self._emit_executor_report_sections(
+                out, self._classify_change_rows(tail_rest), indent="    ", with_other_dash=True
+            )
+        return out
+
     def _build_executor_report(
         self,
         state: dict[str, Any],
         outcome: ActionOutcome,
         notify_status: str,
-        extra_done_lines: list[str] | None = None,
+        topic_notes: dict[str, list[str]] | None = None,
+        include_links: bool = True,
+        forced_card_title: str | None = None,
     ) -> str:
-        lines: list[str] = ["✅ Сделано:"]
-        if extra_done_lines:
-            for row in extra_done_lines:
-                cleaned = str(row or "").strip()
-                if cleaned:
-                    lines.append(f"— {cleaned}")
-        body = (
-            [str(x).strip() for x in outcome.report_lines if str(x).strip()]
-            if outcome.report_lines
-            else [row.strip() for row in str(outcome.text or "").splitlines() if row.strip()]
-        )
-        for row in body:
-            lines.append(f"— {row}")
+        events = self._filtered_events_for_report(outcome, forced_card_title=forced_card_title)
+        lines = self._render_events_hierarchical(events, topic_notes=topic_notes if include_links else None)
         suffix = self._notify_suffix(outcome, notify_status).strip()
         if suffix:
             lines.extend(["", suffix])
 
-        links = self._topic_links_for_outcome(state, outcome)
+        links = self._topic_links_for_outcome(state, outcome) if include_links and not topic_notes else []
         if links:
             lines.append("")
             if len(links) == 1:
@@ -642,31 +1423,12 @@ class BotHandlers:
                     lines.append(f"{idx}. {url}")
         return "\n".join(lines)
 
-    async def _send_to_general_main_chat(
-        self,
-        context: ContextTypes.DEFAULT_TYPE,
-        state: dict[str, Any],
-        text: str,
-        skip_chat_id: int | None = None,
-    ) -> None:
-        group_id = get_last_used_group_id(state)
-        if not group_id:
-            return
-        if skip_chat_id is not None and int(skip_chat_id) == int(group_id):
-            return
-        try:
-            await context.bot.send_message(chat_id=group_id, text=text)
-        except Exception:
-            logger.exception("Failed to send message to general group chat")
-
     async def _process_show_card_action(
         self,
         *,
         update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
         state: dict[str, Any],
         command: ParsedCommand,
-        source_is_dm: bool,
     ) -> bool:
         mode = self._get_llm_mode(update, state)
         pl = self._planka_for_state(state)
@@ -675,18 +1437,6 @@ class BotHandlers:
 
         if mode == "card_context":
             current_card_id = str(state.get("current_card_id") or state.get("last_card_id") or "")
-            current_title = str(state.get("last_card_title") or "").strip()
-            req_norm = normalize_name(requested_title) if requested_title else ""
-            cur_norm = normalize_name(current_title) if current_title else ""
-            wants_current_only = not requested_title or req_norm == cur_norm
-            if not wants_current_only:
-                found = await pl.find_card_by_title(requested_title)
-                if not found or str(found.get("id") or "") != current_card_id:
-                    message = self._other_card_topic_refusal_message(current_title or "")
-                    await update.message.reply_text(
-                        message, reply_markup=self._reply_markup_for_chat(update, state)
-                    )
-                    return True
             target_card_id = current_card_id or None
         else:
             if requested_title:
@@ -719,15 +1469,6 @@ class BotHandlers:
             await update.message.reply_text(card_text, reply_markup=ReplyKeyboardRemove())
         else:
             await update.message.reply_text(card_text, reply_markup=self._card_view_button(target_card_id))
-        if not source_is_dm and not self._is_in_saved_card_topic(update, state):
-            try:
-                await context.bot.send_message(
-                    chat_id=update.effective_user.id,
-                    text=card_text,
-                    reply_markup=self._card_view_button(target_card_id),
-                )
-            except Exception:
-                logger.exception("Failed to mirror card snapshot to DM")
         return True
 
     async def _notify_card_topic(
@@ -736,19 +1477,24 @@ class BotHandlers:
         context: ContextTypes.DEFAULT_TYPE,
         state: dict[str, Any],
         outcome: ActionOutcome,
-    ) -> str:
+    ) -> tuple[str, dict[str, list[str]], list[tuple[int, int, str]]]:
+        """Возвращает также список (group_id, topic_id, текст) для записи в историю темы как assistant."""
         if outcome.scope == "board":
-            return "skip"
+            return "skip", {}, []
         if not outcome.success:
-            return "skip"
+            return "skip", {}, []
         targets = list(outcome.affected_cards)
         if not targets:
-            return "no_targets"
+            return "no_targets", {}, []
 
         chat_id = update.effective_chat.id if update.effective_chat else None
         status = "sent"
+        notes_by_card: dict[str, list[str]] = {}
+        topic_history_entries: list[tuple[int, int, str]] = []
         for card_id, maybe_title in targets:
             card_title = maybe_title or state.get("last_card_title") or f"Карточка {card_id}"
+            card_key = f"id:{card_id}"
+            notes_by_card.setdefault(card_key, [])
             routing = await ensure_card_topic_routing(
                 bot=context.bot,
                 state=state,
@@ -759,8 +1505,12 @@ class BotHandlers:
             if not routing:
                 if not get_last_used_group_id(state):
                     status = "no_group"
+                    notes_by_card[card_key].append("❌ Тема карточки: рабочая группа не подключена.")
                 else:
                     status = "no_topic"
+                    notes_by_card[card_key].append(
+                        f"❌ Тема карточки «{card_title}»: не удалось создать или получить."
+                    )
                 continue
 
             if outcome.action == "update_card" and outcome.sync_topic_title and outcome.card_title:
@@ -773,30 +1523,39 @@ class BotHandlers:
                 )
                 if not renamed:
                     status = "topic_rename_failed"
+                    notes_by_card[card_key].append("❌ Тема карточки: не удалось синхронизировать название темы.")
 
-            if outcome.action == "create_card":
-                topic_text = await self._build_card_snapshot_text(card_id, state)
-                sent = await send_to_card_topic(context.bot, routing, topic_text)
-            elif outcome.action == "delete_card":
-                topic_text = self._topic_report_text(outcome, card_title)
-                sent = await send_to_card_topic(context.bot, routing, topic_text)
-            else:
-                topic_text = self._topic_report_text(outcome, card_title)
-                sent = await send_to_card_topic(
-                    context.bot,
-                    routing,
-                    topic_text,
-                    reply_markup=self._card_view_button(card_id),
-                )
+            if self._effective_message_matches_forum_topic(
+                update, group_id=int(routing.group_id), topic_id=int(routing.topic_id)
+            ):
+                if outcome.action == "delete_card":
+                    await close_card_topic(context.bot, routing)
+                    delete_card_topic_routing(state, card_id)
+                continue
+
+            topic_text = self._topic_report_text(outcome, card_title)
+            sent = await send_to_card_topic(
+                context.bot,
+                routing,
+                topic_text,
+                reply_markup=self._card_view_button(str(card_id)),
+            )
+            if sent:
+                topic_history_entries.append((int(routing.group_id), int(routing.topic_id), topic_text))
             if not sent:
                 status = "send_failed"
+                notes_by_card[card_key].append(
+                    f"❌ Тема карточки: не удалось отправить отчет ({routing.topic_url})."
+                )
                 continue
+            notes_by_card[card_key].append("📨 Отчет отправлен в тему карточки.")
+            notes_by_card[card_key].append(f"Тема: {routing.topic_url}")
 
             if outcome.action == "delete_card":
                 await close_card_topic(context.bot, routing)
                 delete_card_topic_routing(state, card_id)
 
-        return status
+        return status, notes_by_card, topic_history_entries
 
     async def handle_show_cards(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -870,7 +1629,15 @@ class BotHandlers:
         pl = self._planka_for_state(state)
         card_resp = await pl.get_card(card_id)
         card = card_resp.get("item", {})
-        tasks = await pl.get_card_tasks(card_id)
+        included_card = card_resp.get("included", {}) or {}
+        task_lists_raw = included_card.get("taskLists", [])
+        tasks_raw = included_card.get("tasks", [])
+        task_lists = task_lists_raw if isinstance(task_lists_raw, list) else []
+        tasks = tasks_raw if isinstance(tasks_raw, list) else []
+        if not task_lists:
+            task_lists = await pl.get_task_lists_for_card(str(card_id))
+        if not tasks:
+            tasks = await pl.get_card_tasks(str(card_id))
         actions = await pl.get_card_actions(card_id)
         comments = [a for a in actions if a.get("type") == "commentCard"]
         comments = comments[-3:]
@@ -885,23 +1652,40 @@ class BotHandlers:
         state["dialog_history"] = history
         self._state_store.set(user_id, state)
 
+        board = await pl.get_board_context()
+        bincl = board.get("included", {})
+        blabels = bincl.get("labels", []) if isinstance(bincl.get("labels", []), list) else []
+        bcard_labels = bincl.get("cardLabels", []) if isinstance(bincl.get("cardLabels", []), list) else []
+        labels_by_id: dict[str, str] = {}
+        for label in blabels:
+            lid = label.get("id")
+            name = label.get("name")
+            if lid and name:
+                labels_by_id[str(lid)] = str(name)
+        card_label_names: list[str] = []
+        for pair in bcard_labels:
+            if str(pair.get("cardId") or "") != str(card_id):
+                continue
+            ln = labels_by_id.get(str(pair.get("labelId") or ""))
+            if ln:
+                card_label_names.append(ln)
+
         list_name = memory.get("lists_cache", {}).get(str(current_list_id), "Список")
         title = card.get("name") or "Без названия"
-        description = (card.get("description") or "").strip()
-        lines = [f"📋 {title}", f"📁 {list_name}"]
-        if description:
-            lines.extend(["", f"📝 {description}"])
-        if tasks:
-            lines.extend(["", "Задачи:"])
-            for task in tasks:
-                mark = "✅" if task.get("isCompleted") else "☐"
-                lines.append(f"  {mark} {task.get('name', 'Без названия')}")
-        if comments:
-            lines.extend(["", "💬 Последние комментарии:"])
-            for comment in comments:
-                text = (comment.get("data") or {}).get("text") or ""
-                if text:
-                    lines.append(f"  \"{text}\"")
+        comment_rows: list[str] = []
+        for comment in comments:
+            text = str((comment.get("data") or {}).get("text") or "").strip()
+            if text:
+                comment_rows.append(" ".join(text.split()))
+        body = render_single_card_in_column(
+            list_name=str(list_name),
+            card=card if isinstance(card, dict) else {},
+            card_label_names=card_label_names,
+            task_lists=task_lists,
+            tasks=tasks,
+            comments_rows=comment_rows,
+        )
+        lines = [body]
         topic_info = await ensure_card_topic_routing(
             bot=context.bot,
             state=state,
@@ -910,13 +1694,9 @@ class BotHandlers:
             source_chat_id=update.effective_chat.id if update.effective_chat else None,
         )
         self._state_store.set(user_id, state)
-        lines.extend(["", "——"])
         if topic_info:
-            lines.extend(
-                [
-                    f'<a href="{topic_info.topic_url}">Перейти в работу в контексте этой карты</a>',
-                ]
-            )
+            lines.append("——")
+            lines.append(f'<a href="{topic_info.topic_url}">Перейти в работу в контексте этой карты</a>')
         else:
             lines.append("Карточка открыта. Пишите что нужно сделать.")
         await query.message.reply_text(
@@ -992,19 +1772,20 @@ class BotHandlers:
         self._set_runtime_mode(state, self._get_llm_mode(update, state))
         outcome = await self._executor.execute(parsed, state)
         await self._on_card_created(update, context, state, outcome)
-        notify_status = await self._notify_card_topic(update, context, state, outcome)
+        notify_status, topic_notes, _topic_hist = await self._notify_card_topic(
+            update, context, state, outcome
+        )
         state["pending_create_list"] = None
         self._state_store.set(user_id, state)
         final_reply = self._build_executor_report(
             state,
             outcome,
             notify_status,
-            extra_done_lines=[f"Создан новый список «{list_name}»."],
+            topic_notes=topic_notes,
+            include_links=not self._is_in_saved_card_topic(update, state),
         )
-        await query.message.reply_text(
-            final_reply,
-            reply_markup=self._reply_markup_for_chat(update, state),
-        )
+        reply_markup = self._executor_success_reply_markup(update, state, outcome)
+        await query.message.reply_text(final_reply, reply_markup=reply_markup)
 
     async def handle_cancel_create_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -1056,6 +1837,7 @@ class BotHandlers:
 
         try:
             command = ParsedCommand.model_validate(pending)
+            command = command.model_copy(update={"confirmed": True})
             self._set_runtime_mode(state, self._get_llm_mode(update, state))
             outcome = await self._executor.execute(command, state)
         except Exception:
@@ -1074,35 +1856,48 @@ class BotHandlers:
 
         if not outcome.success:
             self._state_store.set(user_id, state)
+            failed_reply = self._build_executor_report(
+                state,
+                outcome,
+                notify_status="skip",
+                topic_notes={},
+                include_links=False,
+            )
             await query.message.reply_text(
-                outcome.text,
+                failed_reply,
                 reply_markup=self._reply_markup_for_chat(update, state),
             )
             return
 
         await self._on_card_created(update, context, state, outcome)
-        notify_status = await self._notify_card_topic(update, context, state, outcome)
+        notify_status, topic_notes, topic_history_entries = await self._notify_card_topic(
+            update, context, state, outcome
+        )
         self._state_store.set(user_id, state)
-        final_reply = self._build_executor_report(state, outcome, notify_status)
+        final_reply = self._build_executor_report(
+            state,
+            outcome,
+            notify_status,
+            topic_notes=topic_notes,
+            include_links=not self._is_in_saved_card_topic(update, state),
+        )
 
-        if (
-            outcome.action == "create_card"
-            and len(outcome.affected_cards) == 1
-            and outcome.card_id
-            and self._is_in_saved_card_topic(update, state)
-        ):
-            reply_markup: ReplyKeyboardMarkup | ReplyKeyboardRemove | InlineKeyboardMarkup = ReplyKeyboardRemove()
-        elif outcome.action == "create_card" and len(outcome.affected_cards) == 1 and outcome.card_id:
-            reply_markup = self._card_view_button(outcome.card_id)
-        else:
-            reply_markup = self._reply_markup_for_chat(update, state)
+        reply_markup = self._executor_success_reply_markup(update, state, outcome)
         await query.message.reply_text(final_reply, reply_markup=reply_markup)
 
         mode = self._get_llm_mode(update, state)
         source_chat_id = update.effective_chat.id if update.effective_chat else user_id
         source_is_dm = source_chat_id == user_id
-        if mode == "general":
+        if mode in ("general", "card_context"):
             self._append_history(state, update, source_is_dm, "user", "да")
+            for group_id, thread_id, ttext in topic_history_entries:
+                self._append_history_for_forum_thread(
+                    state,
+                    group_chat_id=group_id,
+                    thread_id=thread_id,
+                    role="assistant",
+                    text=ttext,
+                )
             self._append_history(state, update, source_is_dm, "assistant", final_reply)
             self._state_store.set(user_id, state)
 
@@ -1127,7 +1922,7 @@ class BotHandlers:
         self._state_store.set(user_id, state)
         cancel_text = "Действие отменено."
         await query.message.reply_text(cancel_text, reply_markup=self._reply_markup_for_chat(update, state))
-        if self._get_llm_mode(update, state) == "general":
+        if self._get_llm_mode(update, state) in ("general", "card_context"):
             source_chat_id = update.effective_chat.id if update.effective_chat else user_id
             source_is_dm = source_chat_id == user_id
             self._append_history(state, update, source_is_dm, "user", "нет")
@@ -1196,6 +1991,32 @@ class BotHandlers:
         if not cleaned:
             return
         scope_key = self._history_scope_key(update, source_is_dm)
+        all_histories = state.get("chat_histories")
+        if not isinstance(all_histories, dict):
+            all_histories = {}
+        history = all_histories.get(scope_key)
+        if not isinstance(history, list):
+            history = []
+        history.append({"role": role, "text": cleaned})
+        all_histories[scope_key] = history[-HISTORY_LIMIT:]
+        state["chat_histories"] = all_histories
+
+    def _append_history_for_forum_thread(
+        self,
+        state: dict[str, Any],
+        *,
+        group_chat_id: int,
+        thread_id: int,
+        role: str,
+        text: str,
+    ) -> None:
+        """История по теме форума (тот же scope_key, что у сообщений внутри темы)."""
+        if role not in {"user", "assistant"}:
+            return
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        scope_key = f"forum:{int(group_chat_id)}:{int(thread_id)}"
         all_histories = state.get("chat_histories")
         if not isinstance(all_histories, dict):
             all_histories = {}
@@ -1350,30 +2171,12 @@ class BotHandlers:
                 continue
             labels_on_card.setdefault(str(card_id), []).append(label_name)
 
-        task_lists_by_card: dict[str, list[dict[str, Any]]] = {}
-        for task_list in task_lists:
-            card_id = task_list.get("cardId")
-            if card_id is None:
-                continue
-            task_lists_by_card.setdefault(str(card_id), []).append(task_list)
-        for bucket in task_lists_by_card.values():
-            bucket.sort(key=lambda x: x.get("position") or 0)
-
-        tasks_by_task_list: dict[str, list[dict[str, Any]]] = {}
-        orphan_tasks_by_card: dict[str, list[dict[str, Any]]] = {}
-        for task in tasks:
-            task_list_id = task.get("taskListId")
-            card_id = task.get("cardId")
-            if task_list_id:
-                tasks_by_task_list.setdefault(str(task_list_id), []).append(task)
-                continue
-            if not card_id:
-                continue
-            orphan_tasks_by_card.setdefault(str(card_id), []).append(task)
-        for bucket in tasks_by_task_list.values():
-            bucket.sort(key=lambda x: x.get("position") or 0)
-        for bucket in orphan_tasks_by_card.values():
-            bucket.sort(key=lambda x: x.get("position") or 0)
+        task_lists_by_card = build_task_lists_by_card(
+            task_lists if isinstance(task_lists, list) else [],
+        )
+        tasks_by_task_list, orphan_tasks_by_card = build_tasks_index(
+            tasks if isinstance(tasks, list) else [],
+        )
 
         cards_by_list: dict[str, list[dict[str, Any]]] = {}
         for card in cards:
@@ -1429,47 +2232,18 @@ class BotHandlers:
                 lines.append("")
             for card_index, card in enumerate(current_cards):
                 card_id = str(card.get("id") or "")
-                title = str(card.get("name") or "Без названия")
-                lines.append(f"  📋 КАРТОЧКА: {title}")
-                description = str(card.get("description") or "").strip()
-                if description:
-                    lines.append("  📝 Описание:")
-                    for raw_line in description.splitlines():
-                        clean_line = str(raw_line).strip()
-                        if clean_line:
-                            lines.append(f"  {clean_line}")
-
                 card_label_names = labels_on_card.get(card_id, [])
-                if card_label_names:
-                    unique_labels = ", ".join(sorted(set(card_label_names), key=str.lower))
-                    lines.append(f"  🏷️ Лейблы: {unique_labels}")
-
-                card_task_lists = task_lists_by_card.get(card_id, [])
-                if card_task_lists:
-                    for task_list in card_task_lists:
-                        task_list_id = task_list.get("id")
-                        task_items = tasks_by_task_list.get(str(task_list_id), []) if task_list_id is not None else []
-                        if task_items:
-                            task_list_name = str(task_list.get("name") or "Без названия")
-                            lines.append(f"  🗂️ ЧЕК-ЛИСТ: {task_list_name}")
-                            for task in task_items:
-                                mark = "✅" if task.get("isCompleted") else "☐"
-                                task_name = str(task.get("name") or "Без названия")
-                                lines.append(f"  - {mark} {task_name}")
-                else:
-                    orphan_tasks = orphan_tasks_by_card.get(card_id, [])
-                    if orphan_tasks:
-                        lines.append("  🗂️ ЧЕК-ЛИСТ: Без названия")
-                        for task in orphan_tasks:
-                            mark = "✅" if task.get("isCompleted") else "☐"
-                            task_name = str(task.get("name") or "Без названия")
-                            lines.append(f"  - {mark} {task_name}")
-
                 comments_rows = comments_by_card.get(card_id, [])
-                if comments_rows:
-                    lines.append("  💬 КОММЕНТАРИИ:")
-                    for text in comments_rows:
-                        lines.append(f"  - {text}")
+                append_card_inner_lines(
+                    lines,
+                    card_id=card_id,
+                    card=card,
+                    card_label_names=card_label_names,
+                    task_lists_by_card=task_lists_by_card,
+                    tasks_by_task_list=tasks_by_task_list,
+                    orphan_tasks_by_card=orphan_tasks_by_card,
+                    comments_rows=comments_rows,
+                )
 
                 if card_index < len(current_cards) - 1:
                     lines.append("")
@@ -1510,28 +2284,6 @@ class BotHandlers:
     def _is_show_labels_request(self, text: str) -> bool:
         return " ".join(text.strip().lower().split()) == SHOW_LABELS_TEXT
 
-    def _force_delete_confirmation(self, parsed_command: ParsedCommand) -> ParsedCommand:
-        command = parsed_command.model_copy(deep=True)
-        dangerous = {"delete_card"}
-        if command.action in dangerous:
-            command.needs_confirmation = True
-            if not command.llm_reply:
-                command.llm_reply = "Подтвердите удаление сообщением: ДА"
-        if command.operations:
-            has_dangerous = False
-            normalized_ops: list[dict[str, Any]] = []
-            for operation in command.operations:
-                op = dict(operation)
-                if str(op.get("action")) in dangerous:
-                    has_dangerous = True
-                normalized_ops.append(op)
-            command.operations = normalized_ops
-            if has_dangerous:
-                command.needs_confirmation = True
-                if not command.llm_reply:
-                    command.llm_reply = "Подтвердите удаление сообщением: ДА"
-        return command
-
     async def _present_outcome_after_execute(
         self,
         update: Update,
@@ -1544,57 +2296,54 @@ class BotHandlers:
         source_is_dm: bool,
         preface_text: str | None = None,
     ) -> None:
-        """Уведомление темы, ответ пользователю, зеркало в ЛС, история general."""
+        """Уведомление тем карточек, ответ в чате источника, история general."""
         if not outcome.success:
-            await update.message.reply_text(
-                outcome.text, reply_markup=self._reply_markup_for_chat(update, state)
+            failed_reply = self._build_executor_report(
+                state,
+                outcome,
+                notify_status="skip",
+                topic_notes={},
+                include_links=False,
             )
-            if mode == "general":
+            await update.message.reply_text(
+                failed_reply, reply_markup=self._reply_markup_for_chat(update, state)
+            )
+            if mode in ("general", "card_context"):
                 self._append_history(state, update, source_is_dm, "user", user_text)
-                self._append_history(state, update, source_is_dm, "assistant", outcome.text)
+                self._append_history(state, update, source_is_dm, "assistant", failed_reply)
                 self._state_store.set(user_id, state)
             return
 
         await self._on_card_created(update, context, state, outcome)
-        notify_status = await self._notify_card_topic(update, context, state, outcome)
+        notify_status, topic_notes, topic_history_entries = await self._notify_card_topic(
+            update, context, state, outcome
+        )
         self._state_store.set(user_id, state)
-        final_reply = self._build_executor_report(state, outcome, notify_status)
+        final_reply = self._build_executor_report(
+            state,
+            outcome,
+            notify_status,
+            topic_notes=topic_notes,
+            include_links=not self._is_in_saved_card_topic(update, state),
+        )
         preface = str(preface_text or "").strip()
         if preface:
             final_reply = f"{preface}\n\n{final_reply}"
 
-        if (
-            outcome.action == "create_card"
-            and len(outcome.affected_cards) == 1
-            and outcome.card_id
-            and self._is_in_saved_card_topic(update, state)
-        ):
-            card_reply_markup: ReplyKeyboardMarkup | ReplyKeyboardRemove | InlineKeyboardMarkup = (
-                ReplyKeyboardRemove()
-            )
-        elif outcome.action == "create_card" and len(outcome.affected_cards) == 1 and outcome.card_id:
-            card_reply_markup = self._card_view_button(outcome.card_id)
-        else:
-            card_reply_markup = self._reply_markup_for_chat(update, state)
+        card_reply_markup = self._executor_success_reply_markup(update, state, outcome)
 
         await update.message.reply_text(final_reply, reply_markup=card_reply_markup)
 
-        if outcome.scope == "board":
-            source_chat_id = update.effective_chat.id if update.effective_chat else None
-            await self._send_to_general_main_chat(
-                context,
-                state,
-                final_reply,
-                skip_chat_id=source_chat_id,
-            )
-        elif not source_is_dm and not self._is_in_saved_card_topic(update, state):
-            try:
-                await context.bot.send_message(chat_id=user_id, text=final_reply)
-            except Exception:
-                logger.exception("Failed to mirror message to DM")
-
-        if mode == "general":
+        if mode in ("general", "card_context"):
             self._append_history(state, update, source_is_dm, "user", user_text)
+            for group_id, thread_id, ttext in topic_history_entries:
+                self._append_history_for_forum_thread(
+                    state,
+                    group_chat_id=group_id,
+                    thread_id=thread_id,
+                    role="assistant",
+                    text=ttext,
+                )
             self._append_history(state, update, source_is_dm, "assistant", final_reply)
             self._state_store.set(user_id, state)
 
@@ -1670,9 +2419,10 @@ class BotHandlers:
 
         try:
             try:
-                snapshot, _, lists_list = await self._build_general_snapshot(state)
+                snapshot, labels_list, lists_list = await self._build_general_snapshot(state)
                 llm_context["board_snapshot"] = snapshot
                 llm_context["lists"] = lists_list
+                llm_context["labels_list"] = labels_list
                 if mode == "card_context":
                     current_card_id = str(state.get("current_card_id") or state.get("last_card_id") or "").strip()
                     if current_card_id:
@@ -1707,7 +2457,7 @@ class BotHandlers:
                     "Исполнитель еще не запускался."
                 )
                 await update.message.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
-                if mode == "general":
+                if mode in ("general", "card_context"):
                     self._append_history(state, update, source_is_dm, "user", user_text)
                     self._append_history(state, update, source_is_dm, "assistant", message)
                     self._state_store.set(user_id, state)
@@ -1719,44 +2469,31 @@ class BotHandlers:
                 f"provider={parsed.provider} action={parsed.command.action}",
             )
 
-            if self._is_in_saved_card_topic(update, state) and self._blocked_label_board_admin_in_card_topic(
-                parsed.command
-            ):
-                pipeline_trace.add("04_policy_card_topic", False, "blocked label admin action in card topic")
-                block_text = (
-                    "Переименование и удаление лейблов доски делаются в общем чате (general). "
-                    "В теме карточки можно создать новый лейбл, назначить лейблы этой карте, "
-                    "спросить список колонок и лейблов и редактировать саму карточку."
-                )
-                await update.message.reply_text(
-                    block_text, reply_markup=self._reply_markup_for_chat(update, state)
-                )
-                return
             if self._is_in_saved_card_topic(update, state):
-                tries_other = await self._targets_other_card_in_card_topic(parsed.command, state)
-                if tries_other:
-                    pipeline_trace.add("04_policy_card_topic", False, "command targets another card")
-                    current_title = str(state.get("last_card_title") or "").strip()
+                normalized, policy_error = self._enforce_card_topic_policy(parsed.command, state)
+                if policy_error:
+                    pipeline_trace.add("04_policy_card_topic", False, policy_error)
                     await update.message.reply_text(
-                        self._other_card_topic_refusal_message(current_title),
+                        policy_error,
                         reply_markup=self._reply_markup_for_chat(update, state),
                     )
                     return
+                if normalized is not None:
+                    parsed.command = normalized
 
             if parsed.command.action == "show_card":
                 handled = await self._process_show_card_action(
                     update=update,
-                    context=context,
                     state=state,
                     command=parsed.command,
-                    source_is_dm=source_is_dm,
                 )
                 if handled:
                     pipeline_trace.add("05_show_card_handled", True, "dedicated handler finished")
                     self._state_store.set(user_id, state)
                     return
 
-            decision = self._dialog.process(parsed.command)
+            board_ctx = await self._build_board_context_for_delete(parsed.command, state)
+            decision = self._dialog.process(parsed.command, board_context=board_ctx)
             pipeline_trace.add(
                 "06_dialog",
                 True,
@@ -1773,7 +2510,7 @@ class BotHandlers:
                 await update.message.reply_text(
                     decision.response_text, reply_markup=reply_markup
                 )
-                if mode == "general":
+                if mode in ("general", "card_context"):
                     self._append_history(state, update, source_is_dm, "user", user_text)
                     self._append_history(state, update, source_is_dm, "assistant", decision.response_text)
                     self._state_store.set(user_id, state)
@@ -1793,7 +2530,7 @@ class BotHandlers:
                     "LLM ответ сформировала, но исполнитель не смог завершить действие."
                 )
                 await update.message.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
-                if mode == "general":
+                if mode in ("general", "card_context"):
                     self._append_history(state, update, source_is_dm, "user", user_text)
                     self._append_history(state, update, source_is_dm, "assistant", message)
                     self._state_store.set(user_id, state)
