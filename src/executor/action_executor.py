@@ -10,6 +10,7 @@ from src.planka.snapshot_render import (
     format_comments_block,
     format_description_block,
     format_labels_on_card_line,
+    format_update_card_labels_delta_line,
     format_update_card_labels_report_line,
 )
 
@@ -227,6 +228,39 @@ class ActionExecutor:
         return None
 
     @staticmethod
+    def _label_names_from_card_payload(data: dict[str, Any], card_id: str) -> list[str]:
+        """Имена лейблов на карточке из ответа GET /api/cards/{id} (item + included)."""
+        cid = str(card_id or "").strip()
+        included = data.get("included")
+        if not isinstance(included, dict):
+            included = {}
+        labels_raw = included.get("labels")
+        labels_list: list[Any] = labels_raw if isinstance(labels_raw, list) else []
+        by_id: dict[str, str] = {}
+        for row in labels_list:
+            if not isinstance(row, dict):
+                continue
+            lid = str(row.get("id") or "").strip()
+            if not lid:
+                continue
+            nm = str(row.get("name") or "").strip()
+            if nm:
+                by_id[lid] = nm
+        cr_raw = included.get("cardLabels")
+        rows: list[Any] = cr_raw if isinstance(cr_raw, list) else []
+        names: list[str] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("cardId") or "").strip() != cid:
+                continue
+            lid = str(row.get("labelId") or "").strip()
+            nm = by_id.get(lid, "").strip()
+            if nm:
+                names.append(nm)
+        return sorted(set(names), key=str.lower)
+
+    @staticmethod
     def _flatten_lines(lines: list[str]) -> list[str]:
         out: list[str] = []
         for row in lines:
@@ -313,6 +347,11 @@ class ActionExecutor:
         if action == "move_card":
             col = ""
             for line in body:
+                if line.startswith("📁 (Перемещена"):
+                    qm = self._quoted(line)
+                    if qm:
+                        col = qm[0]
+                    break
                 if line.startswith("📁 КОЛОНКА:"):
                     col = self._line_after_prefix(line, "📁 КОЛОНКА:")
                     break
@@ -423,14 +462,19 @@ class ActionExecutor:
         if action == "update_card":
             parsed: list[tuple[str, str, list[str]]] = []
             for line in body:
-                if line.startswith("Переименована карточка"):
+                if line.startswith("📋 КАРТОЧКА:") and "→" in line:
+                    parsed.append(("changed", "card_title", [line]))
+                elif line.startswith("Переименована карточка"):
                     parsed.append(("renamed", "card", [line]))
+                elif line.startswith("📁 (Перемещена"):
+                    parsed.append(("changed", "card_list", [line]))
                 elif line.startswith("📁 КОЛОНКА:"):
                     parsed.append(("moved", "card_column", [line]))
                 elif line.startswith("📝 Описание:"):
                     parsed.append(("changed", "description", [line]))
-                elif line.startswith("Изменённый список лейблов:"):
-                    parsed.append(("added", "card_labels", [f"🏷️ {line}"]))
+                elif line.startswith("🏷️ Лейблы:") or line.startswith("Изменённый список лейблов:"):
+                    lab = line if line.startswith("🏷️") else f"🏷️ {line}"
+                    parsed.append(("changed", "card_labels", [lab]))
             targets = outcome.affected_cards or [(card_id or "", card_title)]
             for cid, ttl in targets:
                 for section, entity, lines in parsed:
@@ -703,7 +747,7 @@ class ActionExecutor:
                 action=command.action,
                 success=True,
                 scope="board",
-                report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ {name}"],
+                report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{name}»"],
             )
 
         if command.action == "update_label":
@@ -882,10 +926,26 @@ class ActionExecutor:
             for card_id, _ in targets:
                 await self._planka_req.move_card(card_id, list_id)
             self._remember_card(context, targets[0][0], targets[0][1] or context.get("last_card_title"))
-            col = (command.column or "").strip() or "—"
+            col_raw = (command.column or "").strip()
+            col_disp = col_raw or (await self._list_display_name(str(list_id))).strip() or "—"
+            col_line = f"📁 (Перемещена в КОЛОНКА: «{col_disp}»)"
+            move_events: list[ReportEvent] = []
+            for cid, nm in targets:
+                ttl = (nm if nm is not None else None) or context.get("last_card_title")
+                ttl_s = str(ttl).strip() if ttl else ""
+                move_events.append(
+                    ReportEvent(
+                        section="moved",
+                        scope="card",
+                        entity="card_move",
+                        lines=[col_line],
+                        card_id=str(cid),
+                        card_title=ttl_s or None,
+                    )
+                )
             if len(targets) > 1:
                 body = "\n".join([f"📋 КАРТОЧКА: {name or 'без названия'}" for _, name in targets])
-                block = f"Перемещено в «{col}».\n📁 КОЛОНКА: {col}\n{body}"
+                block = f"Перемещено в «{col_disp}».\n{col_line}\n{body}"
                 return ActionOutcome(
                     text=block,
                     action=command.action,
@@ -894,18 +954,20 @@ class ActionExecutor:
                     card_title=targets[0][1] or context.get("last_card_title"),
                     affected_cards=targets,
                     report_lines=[block],
+                    report_events=move_events,
                 )
             one_name = targets[0][1] or context.get("last_card_title") or "без названия"
-            block = f"Перемещено в «{col}».\n📁 КОЛОНКА: {col}\n📋 КАРТОЧКА: {one_name}"
+            block = f"Перемещено в «{col_disp}».\n{col_line}\n📋 КАРТОЧКА: {one_name}"
             lines = [block]
             return ActionOutcome(
                 text=block,
                 action=command.action,
                 success=True,
                 card_id=targets[0][0],
-                card_title=context.get("last_card_title"),
+                card_title=targets[0][1] or context.get("last_card_title"),
                 affected_cards=targets,
                 report_lines=lines,
+                report_events=move_events,
             )
 
         if command.action == "add_comment":
@@ -1014,6 +1076,14 @@ class ActionExecutor:
                     action=command.action,
                     success=False,
                 )
+
+            snapshots: dict[str, dict[str, Any]] = {}
+            for cid, _ in targets:
+                try:
+                    snapshots[cid] = await self._planka_req.get_card(cid)
+                except Exception:
+                    snapshots[cid] = {}
+
             list_name = command.column or command.status
             list_id = None
             if list_name:
@@ -1030,6 +1100,7 @@ class ActionExecutor:
                         card_id=targets[0][0],
                         card_title=context.get("last_card_title"),
                     )
+
             needs_patch = (
                 command.title is not None
                 or command.description is not None
@@ -1048,23 +1119,47 @@ class ActionExecutor:
                     missing = await self._planka_req.set_card_labels_by_names(card_id, command.labels)
                     if missing:
                         break
+
             if command.labels and missing:
-                if missing:
-                    ok_labels = [ln for ln in command.labels if ln not in set(missing)]
-                    lines: list[str] = []
+                ok_labels = [ln for ln in command.labels if ln not in set(missing)]
+                lines: list[str] = []
+                cid0 = targets[0][0]
+                snap0 = snapshots.get(cid0) or {}
+                before_lb = self._label_names_from_card_payload(snap0, str(cid0))
+                fl_ok = format_update_card_labels_delta_line(before_lb, ok_labels)
+                if not fl_ok:
                     fl_ok = format_update_card_labels_report_line(ok_labels)
-                    if fl_ok:
-                        lines.append(fl_ok)
-                    lines.append(f"⚠️ На доске нет лейблов: {', '.join(missing)}.")
-                    return ActionOutcome(
-                        text="\n".join(lines),
-                        action=command.action,
-                        success=True,
-                        card_id=targets[0][0],
-                        card_title=command.title or context.get("last_card_title"),
-                        affected_cards=targets,
-                        report_lines=lines,
+                if fl_ok:
+                    lines.append(fl_ok)
+                lines.append(f"⚠️ На доске нет лейблов: {', '.join(missing)}.")
+                rep_ev: list[ReportEvent] = []
+                if fl_ok:
+                    ct = (
+                        str(command.title).strip()
+                        if command.title is not None and str(command.title).strip()
+                        else (targets[0][1] or context.get("last_card_title"))
                     )
+                    rep_ev.append(
+                        ReportEvent(
+                            section="changed",
+                            scope="card",
+                            entity="card_labels",
+                            lines=[fl_ok],
+                            card_id=str(cid0),
+                            card_title=str(ct).strip() if ct else None,
+                        )
+                    )
+                return ActionOutcome(
+                    text="\n".join(lines),
+                    action=command.action,
+                    success=True,
+                    card_id=cid0,
+                    card_title=command.title or context.get("last_card_title"),
+                    affected_cards=targets,
+                    report_lines=lines,
+                    report_events=rep_ev,
+                )
+
             if not needs_patch and not command.labels:
                 return ActionOutcome(
                     text="Укажите, что изменить: название, описание, колонку, статус или лейблы.",
@@ -1073,49 +1168,133 @@ class ActionExecutor:
                     card_id=targets[0][0],
                     card_title=context.get("last_card_title"),
                 )
-            self._remember_card(context, targets[0][0], command.title or targets[0][1] or context.get("last_card_title"))
+
+            mem_title = (
+                str(command.title).strip()
+                if command.title is not None and str(command.title).strip()
+                else (targets[0][1] or context.get("last_card_title"))
+            )
+            self._remember_card(context, targets[0][0], mem_title)
+
             col_human = (list_name or "").strip()
             if list_id and not col_human:
-                col_human = await self._list_display_name(str(list_id))
+                col_human = (await self._list_display_name(str(list_id))).strip()
 
-            detail: list[str] = []
-            if command.title is not None and str(command.title).strip():
-                detail.append(f"Переименована карточка: 📋 КАРТОЧКА: «{command.title.strip()}»")
-            if command.description is not None:
-                db = format_description_block(command.description or "")
-                if db:
-                    detail.append(db)
-            if list_id and col_human:
-                detail.append(f"📁 КОЛОНКА: {col_human}")
-            if command.labels:
-                fl = format_update_card_labels_report_line(list(command.labels))
-                if fl:
-                    detail.append(fl)
+            ordered_labels = sorted(
+                {str(x).strip() for x in (command.labels or []) if str(x).strip()},
+                key=str.lower,
+            )
+
+            all_events: list[ReportEvent] = []
+            all_lines: list[str] = []
+
+            for card_id, display_title in targets:
+                snap = snapshots.get(card_id) or {}
+                item = snap.get("item") if isinstance(snap.get("item"), dict) else {}
+                old_title = str(item.get("name") or display_title or "").strip()
+                old_list_raw = item.get("listId")
+                old_list_id = (
+                    str(old_list_raw).strip() if old_list_raw is not None and str(old_list_raw).strip() else ""
+                )
+
+                new_nm = (
+                    str(command.title).strip()
+                    if command.title is not None and str(command.title).strip()
+                    else old_title
+                )
+
+                if command.title is not None and str(command.title).strip() and new_nm != old_title:
+                    ll = f"📋 КАРТОЧКА: «{old_title}» → «{new_nm}»"
+                    all_events.append(
+                        ReportEvent(
+                            section="changed",
+                            scope="card",
+                            entity="card_title",
+                            lines=[ll],
+                            card_id=str(card_id),
+                            card_title=new_nm,
+                        )
+                    )
+                    all_lines.append(ll)
+
+                if list_id and col_human and str(list_id) != old_list_id:
+                    cld = col_human.strip()
+                    cl = f"📁 (Перемещена в КОЛОНКА: «{cld}»)"
+                    ttl_ev = new_nm
+                    all_events.append(
+                        ReportEvent(
+                            section="changed",
+                            scope="card",
+                            entity="card_list",
+                            lines=[cl],
+                            card_id=str(card_id),
+                            card_title=ttl_ev,
+                        )
+                    )
+                    all_lines.append(cl)
+
+                if command.description is not None:
+                    db = format_description_block(command.description or "")
+                    if db:
+                        d_lines = [x.strip() for x in db.splitlines() if x.strip()]
+                        if d_lines:
+                            all_events.append(
+                                ReportEvent(
+                                    section="changed",
+                                    scope="card",
+                                    entity="description",
+                                    lines=d_lines,
+                                    card_id=str(card_id),
+                                    card_title=new_nm,
+                                )
+                            )
+                            all_lines.extend(d_lines)
+
+                if command.labels:
+                    old_lb = self._label_names_from_card_payload(snap, str(card_id))
+                    fl = format_update_card_labels_delta_line(old_lb, list(ordered_labels))
+                    if fl:
+                        all_events.append(
+                            ReportEvent(
+                                section="changed",
+                                scope="card",
+                                entity="card_labels",
+                                lines=[fl],
+                                card_id=str(card_id),
+                                card_title=new_nm,
+                            )
+                        )
+                        all_lines.append(fl)
+
+            out_title = (
+                str(command.title).strip()
+                if command.title is not None and str(command.title).strip()
+                else (targets[0][1] or context.get("last_card_title"))
+            )
+            sync_ren = bool(command.title is not None and str(command.title).strip())
 
             if len(targets) > 1:
-                lines: list[str] = []
-                lines.extend(detail)
                 return ActionOutcome(
-                    text="\n".join(lines),
+                    text="\n".join(all_lines),
                     action=command.action,
                     success=True,
                     card_id=targets[0][0],
-                    card_title=command.title or targets[0][1] or context.get("last_card_title"),
-                    sync_topic_title=bool(command.title),
+                    card_title=out_title,
+                    sync_topic_title=sync_ren,
                     affected_cards=targets,
-                    report_lines=lines,
+                    report_lines=all_lines,
+                    report_events=all_events,
                 )
-            lines: list[str] = []
-            lines.extend(detail)
             return ActionOutcome(
-                text="\n".join(lines),
+                text="\n".join(all_lines),
                 action=command.action,
                 success=True,
                 card_id=targets[0][0],
-                card_title=command.title or context.get("last_card_title"),
-                sync_topic_title=bool(command.title),
+                card_title=out_title,
+                sync_topic_title=sync_ren,
                 affected_cards=targets,
-                report_lines=lines,
+                report_lines=all_lines,
+                report_events=all_events,
             )
 
         if command.action == "delete_card":

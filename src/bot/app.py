@@ -11,7 +11,11 @@ async def _setup_bot_command_menu(application: Application) -> None:
             BotCommand("start", "Персональная доска и панель"),
             BotCommand("desk", "Показать доску"),
             BotCommand("lables", "Лейблы доски"),
-            BotCommand("reset_context", "Сброс привязок групп и тем"),
+            BotCommand(
+                "reset_context",
+                "Сбросить контекст истории чата — только в чате, где введена команда",
+            ),
+            BotCommand("add_user", "Добавить пользователя по Telegram ID"),
         ]
     )
 
@@ -22,6 +26,7 @@ def build_application(token: str, handlers: BotHandlers) -> Application:
     app.add_handler(CommandHandler("desk", handlers.handle_desk_command))
     app.add_handler(CommandHandler("lables", handlers.handle_lables_command))
     app.add_handler(CommandHandler("reset_context", handlers.handle_reset_context))
+    app.add_handler(CommandHandler("add_user", handlers.handle_add_user))
     app.add_handler(CallbackQueryHandler(handlers.handle_show_cards, pattern=r"^nav_show_cards:"))
     app.add_handler(CallbackQueryHandler(handlers.handle_open_card, pattern=r"^open_card:"))
     app.add_handler(CallbackQueryHandler(handlers.handle_show_card_snapshot, pattern=r"^show_card:"))

@@ -41,6 +41,8 @@ class Settings:
     llm_general_tools_path: str
     llm_card_prompt_path: str
     llm_snapshot_structure_prompt_path: str
+    board_llm_diff_report_enabled: bool
+    llm_board_diff_report_prompt_path: str
     app_log_level: str
     state_db_path: str
     http_timeout_seconds: float
@@ -79,6 +81,11 @@ def load_settings() -> Settings:
             "LLM_SNAPSHOT_STRUCTURE_PROMPT_PATH",
             "prompts/system_prompt_board_snapshot_structure.md",
         ),
+        board_llm_diff_report_enabled=_to_bool(os.getenv("BOARD_LLM_DIFF_REPORT_ENABLED", "false"), False),
+        llm_board_diff_report_prompt_path=os.getenv(
+            "LLM_BOARD_DIFF_REPORT_PROMPT_PATH",
+            "prompts/system_prompt_board_diff_report.md",
+        ),
         app_log_level=os.getenv("APP_LOG_LEVEL", "INFO"),
         state_db_path=os.getenv("STATE_DB_PATH", "/app/data/state.db"),
         http_timeout_seconds=float(os.getenv("HTTP_TIMEOUT_SECONDS", "20")),
@@ -114,6 +121,8 @@ def validate_settings(settings: Settings) -> None:
             missing.append("LLM_CARD_PROMPT_PATH(file not found)")
         if not Path(settings.llm_snapshot_structure_prompt_path).exists():
             missing.append("LLM_SNAPSHOT_STRUCTURE_PROMPT_PATH(file not found)")
+        if not Path(settings.llm_board_diff_report_prompt_path).exists():
+            missing.append("LLM_BOARD_DIFF_REPORT_PROMPT_PATH(file not found)")
         url = (settings.yandex_gpt_api_url or "").strip()
         if url and "chat/completions" not in url:
             logger.warning(

@@ -174,3 +174,18 @@ def format_update_card_labels_report_line(label_names: list[str]) -> str:
         return ""
     unique = ", ".join(sorted(set(names), key=str.lower))
     return f"Изменённый список лейблов: {unique}"
+
+
+def format_update_card_labels_delta_line(before: list[str], after: list[str]) -> str:
+    """Лейблы карточки «было» → «стало»; если «до» неизвестно — как итоговый список."""
+    bset = sorted({str(x).strip() for x in before if str(x).strip()}, key=str.lower)
+    aset = sorted({str(x).strip() for x in after if str(x).strip()}, key=str.lower)
+    bs = ", ".join(bset)
+    as_ = ", ".join(aset)
+    if not bs and not as_:
+        return ""
+    if not bs:
+        return format_update_card_labels_report_line(list(aset))
+    if bs != as_:
+        return f"🏷️ Лейблы: «{bs}» → «{as_}»"
+    return format_update_card_labels_report_line(list(aset))

@@ -23,6 +23,26 @@ class StateStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS extra_allowed_user_id (
+                    user_id INTEGER PRIMARY KEY NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def list_extra_allowed_user_ids(self) -> list[int]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT user_id FROM extra_allowed_user_id ORDER BY user_id").fetchall()
+        return [int(r[0]) for r in rows]
+
+    def add_extra_allowed_user_id(self, user_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO extra_allowed_user_id(user_id) VALUES (?)",
+                (user_id,),
+            )
             conn.commit()
 
     def get(self, user_id: int) -> dict[str, Any]:

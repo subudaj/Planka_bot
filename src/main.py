@@ -15,6 +15,7 @@ def main() -> None:
     validate_settings(settings)
 
     state_store = StateStore(settings.state_db_path)
+    allowed_user_ids: set[int] = set(settings.allowed_telegram_user_ids) | set(state_store.list_extra_allowed_user_ids())
     nlp_service = NlpService(settings)
     dialog_manager = DialogManager()
     planka_client = PlankaClient(settings)
@@ -22,7 +23,7 @@ def main() -> None:
 
     handlers = BotHandlers(
         settings=settings,
-        allowed_user_ids=settings.allowed_telegram_user_ids,
+        allowed_user_ids=allowed_user_ids,
         nlp_service=nlp_service,
         dialog_manager=dialog_manager,
         action_executor=executor,

@@ -58,6 +58,7 @@ class YandexGptProvider:
         self._general_tools_path = Path(settings.llm_general_tools_path)
         self._card_prompt_path = Path(settings.llm_card_prompt_path)
         self._snapshot_structure_prompt_path = Path(settings.llm_snapshot_structure_prompt_path)
+        self._board_diff_report_prompt_path = Path(settings.llm_board_diff_report_prompt_path)
         self._debug_dir = _default_llm_debug_dir()
         self._debug_dir.mkdir(parents=True, exist_ok=True)
         self._general_tools = self._load_general_tools()
@@ -298,6 +299,63 @@ class YandexGptProvider:
             prompt_meta["snapshot_structure_prompt_chars"] = 0
         prompt_meta["system_prompt_chars"] = len(template)
         return template, prompt_meta
+
+    async def board_diff_report(
+        self,
+        *,
+        snapshot_before: str,
+        snapshot_after: str,
+        executor_notes: str,
+        pipeline_trace: Any | None = None,
+    ) -> str:
+        """Один запрос chat/completions без tools: отчёт по разнице двух снимков доски."""
+        try:
+            system_prompt = self._board_diff_report_prompt_path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError as exc:
+            raise ValueError(f"Board diff prompt not found: {self._board_diff_report_prompt_path}") from exc
+        except OSError as exc:
+            raise ValueError(f"Failed to read board diff prompt: {self._board_diff_report_prompt_path}") from exc
+
+        user_payload = (
+            "--- Снимок «ДО» ---\n"
+            f"{snapshot_before}\n\n"
+            "--- Снимок «ПОСЛЕ» ---\n"
+            f"{snapshot_after}\n\n"
+            "--- Комментарий исполнителя ---\n"
+            f"{executor_notes}"
+        )
+        payload: dict[str, Any] = {
+            "model": self._settings.yandex_gpt_model_uri,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_payload},
+            ],
+            "temperature": 0.1,
+            "max_tokens": 4096,
+            "stream": False,
+        }
+        if pipeline_trace is not None and hasattr(pipeline_trace, "add"):
+            pipeline_trace.add(
+                "07b_board_diff_llm",
+                True,
+                f"before_chars={len(snapshot_before)} after_chars={len(snapshot_after)} notes_chars={len(executor_notes)}",
+            )
+        data = await self._call_llm(payload)
+        text = _extract_assistant_plain_text(data)
+        if not text.strip():
+            raise ValueError("Board diff LLM returned empty assistant content")
+        return text.strip()
+
+
+def _extract_assistant_plain_text(response_data: dict[str, Any]) -> str:
+    choices = response_data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("OpenAI response has no choices")
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message")
+    if not isinstance(message, dict):
+        raise ValueError("OpenAI response has no message in first choice")
+    return str(message.get("content") or "")
 
 
 def _unique_placeholder_keys_in_template(template: str) -> list[str]:

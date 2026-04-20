@@ -26,6 +26,8 @@ from src.config import Settings
 from src.logging_pipeline import new_pipeline_trace
 from src.nlp.contracts import ParsedCommand
 from src.nlp.service import NlpService
+from src.reporting.command_mutations import command_mutates_planka_board
+from src.reporting.executor_notes import format_executor_notes_for_board_diff
 from src.planka.client import PlankaClient
 from src.planka.mappers import normalize_name
 from src.planka.snapshot_render import (
@@ -46,6 +48,37 @@ CONFIRM_ACTION_NO_CALLBACK = "confirm_action_no"
 HISTORY_LIMIT = 10
 logger = logging.getLogger(__name__)
 
+BOARD_DIFF_LLM_FAILED_TEXT = (
+    "Изменения на доске могли быть уже применены. "
+    "Не удалось сформировать текст отчёта по снимкам (ошибка связи с моделью или пустой ответ). "
+    "При необходимости посмотрите актуальное состояние доски командой «покажи доску»."
+)
+
+
+def resolve_list_display_name_from_board_lists(lists: list[Any], list_id: Any) -> str:
+    """Имя колонки по included lists из get_board_context; id сравниваются как str."""
+    if list_id is None or list_id == "":
+        return ""
+    sid = str(list_id)
+    for item in lists:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("id")) == sid:
+            return str(item.get("name") or "").strip()
+    return ""
+
+
+UNAUTHORIZED_ONBOARDING_TEXT = (
+    "Вы пока не подключены к рабочей команде этого бота.\n\n"
+    "Чтобы поднять свою инфраструктуру:\n"
+    "— разверните Planka (свой сервер или облако);\n"
+    "— создайте доску и настройте доступ по API;\n"
+    "— задайте переменные окружения бота (Telegram, Planka, LLM) по инструкции проекта.\n\n"
+    "Если вас пригласил участник команды, пусть он выполнит команду /add_user и укажет ваш числовой "
+    "Telegram ID (его можно посмотреть в профиле / настройках Telegram).\n\n"
+    "Выдача готового архива проекта со скриптами для скачивания планируется отдельно."
+)
+
 
 def get_main_reply_keyboard(show_group_setup_button: bool = False) -> ReplyKeyboardMarkup:
     rows = [[MAIN_SELECT_BUTTON]]
@@ -62,7 +95,7 @@ class BotHandlers:
     def __init__(
         self,
         settings: Settings,
-        allowed_user_ids: frozenset[int],
+        allowed_user_ids: set[int],
         nlp_service: NlpService,
         dialog_manager: DialogManager,
         action_executor: ActionExecutor,
@@ -77,6 +110,33 @@ class BotHandlers:
         self._planka = planka_client
         self._state_store = state_store
         self._memory_state: dict[int, dict[str, Any]] = {}
+
+    async def _reply_unauthorized_onboarding(self, update: Update) -> None:
+        msg = update.effective_message
+        if not msg:
+            return
+        await msg.reply_text(UNAUTHORIZED_ONBOARDING_TEXT, reply_markup=ReplyKeyboardRemove())
+
+    def _is_private_bot_dm(self, update: Update) -> bool:
+        """Личный чат пользователя с ботом (не группа)."""
+        chat = update.effective_chat
+        user = update.effective_user
+        if not chat or not user:
+            return False
+        return chat.type == Chat.PRIVATE and int(chat.id) == int(user.id)
+
+    def _append_dm_preview_view_history(self, update: Update, state: dict[str, Any], text: str) -> None:
+        """В ЛС: одна строка user в историю для LLM (просмотр карточки / лейблов)."""
+        if not self._is_private_bot_dm(update):
+            return
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return
+        uid = update.effective_user.id if update.effective_user else 0
+        if not uid:
+            return
+        self._append_history(state, update, True, "user", cleaned)
+        self._state_store.set(uid, state)
 
     def _planka_for_state(self, state: dict[str, Any]) -> PlankaClient:
         bid = state.get("personal_planka_board_id")
@@ -498,17 +558,22 @@ class BotHandlers:
                 await update.effective_message.reply_text(message, reply_markup=self._setup_inline_keyboard())
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
         if update.effective_user and update.effective_user.id in self._allowed_user_ids:
             state = self._state_store.get(update.effective_user.id)
             await self._invalidate_stale_forum_group(context, state)
             await self._remember_forum_group(update, context, state, update.effective_user.id)
             self._state_store.set(update.effective_user.id, state)
             keyboard = self._reply_markup_for_chat(update, state)
-        else:
-            keyboard = get_main_reply_keyboard(False)
+            await update.message.reply_text(
+                "Бот активен. Пишите задачу обычным текстом, выбирайте карточки кнопкой или подключите рабочую группу.",
+                reply_markup=keyboard,
+            )
+            return
         await update.message.reply_text(
-            "Бот активен. Пишите задачу обычным текстом, выбирайте карточки кнопкой или подключите рабочую группу.",
-            reply_markup=keyboard,
+            UNAUTHORIZED_ONBOARDING_TEXT,
+            reply_markup=ReplyKeyboardRemove(),
         )
 
     def _ensure_memory(self, user_id: int) -> dict[str, Any]:
@@ -593,11 +658,7 @@ class BotHandlers:
         labels = included.get("labels", []) if isinstance(included.get("labels", []), list) else []
         card_labels = included.get("cardLabels", []) if isinstance(included.get("cardLabels", []), list) else []
 
-        list_name = ""
-        for item in lists:
-            if item.get("id") == card.get("listId"):
-                list_name = str(item.get("name") or "")
-                break
+        list_name = resolve_list_display_name_from_board_lists(lists, card.get("listId"))
 
         labels_by_id: dict[str, str] = {}
         for label in labels:
@@ -623,7 +684,7 @@ class BotHandlers:
                 comment_rows.append(" ".join(text.split()))
 
         return render_single_card_in_column(
-            list_name=list_name or "Список",
+            list_name=list_name,
             card=card if isinstance(card, dict) else {},
             card_label_names=card_label_names,
             task_lists=task_lists,
@@ -639,6 +700,63 @@ class BotHandlers:
             include_links=False,
             forced_card_title=card_title,
         )
+
+    async def _try_board_diff_llm_report(
+        self,
+        *,
+        snapshot_before: str,
+        snapshot_after: str,
+        outcome: ActionOutcome,
+        pipeline_trace: Any | None,
+    ) -> tuple[str | None, str | None]:
+        """(текст_отчёта, None) при успехе; (None, текст_ошибки_для_пользователя) при сбое."""
+        try:
+            text = await self._nlp.board_diff_report(
+                snapshot_before=snapshot_before,
+                snapshot_after=snapshot_after,
+                executor_notes=format_executor_notes_for_board_diff(outcome),
+                pipeline_trace=pipeline_trace,
+            )
+            cleaned = str(text or "").strip()
+            if not cleaned:
+                return None, BOARD_DIFF_LLM_FAILED_TEXT
+            return cleaned, None
+        except Exception:
+            logger.exception("Board diff LLM report failed")
+            return None, BOARD_DIFF_LLM_FAILED_TEXT
+
+    def _compose_override_executor_reply(
+        self,
+        *,
+        state: dict[str, Any],
+        outcome: ActionOutcome,
+        notify_status: str,
+        topic_notes: dict[str, list[str]] | None,
+        include_links: bool,
+        core_report: str,
+    ) -> str:
+        """Тело отчёта от LLM по снимкам + те же хвосты, что у классического отчёта (темы, ссылки)."""
+        blocks: list[str] = [core_report.strip()]
+        flat_notes: list[str] = []
+        for vals in (topic_notes or {}).values():
+            for v in vals or []:
+                s = str(v).strip()
+                if s:
+                    flat_notes.append(s)
+        if flat_notes:
+            blocks.append("\n".join(flat_notes))
+        body = "\n\n".join(blocks)
+        suffix = self._notify_suffix(outcome, notify_status).strip()
+        if suffix:
+            body = f"{body}\n\n{suffix}"
+        links = self._topic_links_for_outcome(state, outcome) if include_links and not topic_notes else []
+        if links:
+            body += "\n\n"
+            if len(links) == 1:
+                body += f"Тема карточки: {links[0]}"
+            else:
+                body += "Темы карточек:\n" + "\n".join(f"{i}. {u}" for i, u in enumerate(links, start=1))
+        return body
 
     async def _build_board_context_for_delete(
         self,
@@ -726,6 +844,64 @@ class BotHandlers:
         if entity == "board_column":
             return 1
         return 9
+
+    @staticmethod
+    def _card_event_sort_key(ev: ReportEvent) -> tuple[int, str]:
+        """Стабильный порядок строк внутри одной карточки (каркас сверху, комментарии ниже)."""
+        sec = ev.section
+        ent = ev.entity
+        if sec == "changed":
+            rank = {
+                "card_title": 0,
+                "card": 0,
+                "card_list": 1,
+                "card_column": 1,
+                "card_move": 1,
+                "description": 2,
+                "card_labels": 3,
+                "comments": 10,
+                "checklist": 11,
+            }.get(ent, 50)
+            return (rank, ent)
+        if sec == "moved":
+            return (0 if ent in {"card_move", "card_column"} else 5, ent)
+        return (0, ent)
+
+    @staticmethod
+    def _header_title_from_card_bucket(bucket: list[ReportEvent]) -> str:
+        """Имя в шапке блока: после переименования — новое имя из строки «… → …», иначе из событий."""
+        for ev in bucket:
+            for ln in ev.lines:
+                s = str(ln or "").strip()
+                if s.startswith("📋 КАРТОЧКА:") and "→" in s:
+                    tail = s.split("→", 1)[-1].strip()
+                    if tail.startswith("«") and tail.endswith("»"):
+                        inner = tail[1:-1].strip()
+                        if inner:
+                            return inner
+                    t = tail.strip(" «»")
+                    if t:
+                        return t
+        for ev in bucket:
+            if ev.card_title and str(ev.card_title).strip():
+                return str(ev.card_title).strip()
+        return "Без названия"
+
+    @staticmethod
+    def _inner_card_title_line_redundant(header_title: str, line: str) -> bool:
+        """Скрыть только дубль «📋 КАРТОЧКА: то же имя», не трогать строки с «→»."""
+        s = str(line or "").strip()
+        if not s.startswith("📋 КАРТОЧКА:") or "→" in s:
+            return False
+
+        def _plain(t: str) -> str:
+            u = t.strip()
+            if u.startswith("«") and u.endswith("»"):
+                return u[1:-1].strip()
+            return u
+
+        rest = s.split(":", 1)[1].strip() if ":" in s else ""
+        return _plain(rest) == _plain(header_title)
 
     @staticmethod
     def _card_key_for_event(event: ReportEvent) -> str:
@@ -933,15 +1109,12 @@ class BotHandlers:
             if board_sec and cards_in_sec:
                 out.append("")
 
-            # Card blocks — one complete block per card
-            skip_entities = {"card", "card_column", "card_move"}
+            # Card blocks — one complete block per card (все события карточки выводятся, без skip_entities)
             for cidx, card_key in enumerate(cards_in_sec):
                 if cidx > 0:
                     out.append("")
                 bucket = self._merge_checklist_completions(by_card[card_key])
-                title = str(
-                    next((ev.card_title for ev in bucket if ev.card_title), "Без названия")
-                ).strip()
+                title = self._header_title_from_card_bucket(bucket)
 
                 # Card header
                 if section == "created":
@@ -951,29 +1124,19 @@ class BotHandlers:
                 else:
                     out.append(f"    📋 КАРТОЧКА: {title}")
 
-                # Column line for created or moved cards
-                if section in {"created", "moved"}:
-                    for ev in bucket:
-                        if ev.entity not in {"card_column", "card_move"}:
-                            continue
-                        for line in ev.lines:
-                            if line.startswith("📁 КОЛОНКА:"):
-                                col_name = line[len("📁 КОЛОНКА:"):].strip()
-                                out.append(f"      📁 (КОЛОНКА: {col_name})")
-
                 # События основной секции карточки (та же, что снаружи для этого блока) — заголовок сразу под карточкой
-                primary_evs = [
-                    ev
-                    for ev in bucket
-                    if ev.section == section and ev.entity not in skip_entities
-                ]
+                primary_evs = sorted(
+                    [ev for ev in bucket if ev.section == section],
+                    key=self._card_event_sort_key,
+                )
                 if primary_evs:
                     out.append(f"    {self._report_section_title(section)}")
                     for ev in primary_evs:
                         prefix = "❌ " if not ev.success else ""
                         for line in ev.lines:
-                            if not line.startswith("📋 КАРТОЧКА:"):
-                                out.append(f"      {prefix}{line}")
+                            if self._inner_card_title_line_redundant(title, line):
+                                continue
+                            out.append(f"      {prefix}{line}")
                         if ev.error and not ev.success and ev.error not in " ".join(ev.lines):
                             out.append(f"      Причина: {ev.error}")
 
@@ -981,30 +1144,21 @@ class BotHandlers:
                 for sub_section in sections:
                     if sub_section == section:
                         continue
-                    sub_evs = [
-                        ev
-                        for ev in bucket
-                        if ev.section == sub_section and ev.entity not in skip_entities
-                    ]
+                    sub_evs = sorted(
+                        [ev for ev in bucket if ev.section == sub_section],
+                        key=self._card_event_sort_key,
+                    )
                     if not sub_evs:
                         continue
                     out.append(f"    {self._report_section_title(sub_section)}")
                     for ev in sub_evs:
                         prefix = "❌ " if not ev.success else ""
                         for line in ev.lines:
-                            if not line.startswith("📋 КАРТОЧКА:"):
-                                out.append(f"      {prefix}{line}")
+                            if self._inner_card_title_line_redundant(title, line):
+                                continue
+                            out.append(f"      {prefix}{line}")
                         if ev.error and not ev.success and ev.error not in " ".join(ev.lines):
                             out.append(f"      Причина: {ev.error}")
-
-                # Error events for card-level failed actions
-                for ev in bucket:
-                    if not ev.success and ev.entity in skip_entities:
-                        for line in ev.lines:
-                            if not line.startswith("📋 КАРТОЧКА:"):
-                                out.append(f"    ❌ {line}")
-                        if ev.error and ev.error not in " ".join(ev.lines):
-                            out.append(f"    Причина: {ev.error}")
 
                 # Topic notes at the very end of this card's block
                 if card_key not in noted_cards:
@@ -1046,6 +1200,7 @@ class BotHandlers:
                 "🏷️ ЛЕЙБЛЫ ДОСКИ",
                 "🏷️ Лейблы:",
                 "📁 КОЛОНКА:",
+                "📁 (Перемещена",
                 "📂 В Столбце:",
                 "📋 КАРТОЧКА:",
                 "Изменённый список лейблов:",
@@ -1108,6 +1263,12 @@ class BotHandlers:
                 continue
 
             if "→" in cleaned:
+                if cleaned.startswith("📋 КАРТОЧКА:"):
+                    sections["changed"].append(cleaned)
+                    continue
+                if cleaned.startswith("🏷️ Лейблы:") and "лейблы доски" not in lower:
+                    sections["changed"].append(cleaned)
+                    continue
                 if cleaned.startswith("💬") or "комментарии" in lower:
                     sections["changed"].append(cleaned)
                     continue
@@ -1131,6 +1292,10 @@ class BotHandlers:
 
             if cleaned.startswith("Добавлена колонка на доске"):
                 sections["created"].append(cleaned)
+                continue
+
+            if cleaned.startswith("📁 (Перемещена"):
+                sections["changed"].append(cleaned)
                 continue
 
             if cleaned.startswith("📁 КОЛОНКА:") and "→" not in cleaned:
@@ -1477,6 +1642,8 @@ class BotHandlers:
         context: ContextTypes.DEFAULT_TYPE,
         state: dict[str, Any],
         outcome: ActionOutcome,
+        *,
+        topic_report_override: str | None = None,
     ) -> tuple[str, dict[str, list[str]], list[tuple[int, int, str]]]:
         """Возвращает также список (group_id, topic_id, текст) для записи в историю темы как assistant."""
         if outcome.scope == "board":
@@ -1533,7 +1700,10 @@ class BotHandlers:
                     delete_card_topic_routing(state, card_id)
                 continue
 
-            topic_text = self._topic_report_text(outcome, card_title)
+            if topic_report_override and str(topic_report_override).strip():
+                topic_text = str(topic_report_override).strip()
+            else:
+                topic_text = self._topic_report_text(outcome, card_title)
             sent = await send_to_card_topic(
                 context.bot,
                 routing,
@@ -1579,6 +1749,10 @@ class BotHandlers:
         self._bind_planka_to_state(state)
         pl = self._planka_for_state(state)
         self._state_store.set(user_id, state)
+        board = await pl.get_board_context()
+        bincl = board.get("included", {}) or {}
+        board_lists = bincl.get("lists", []) if isinstance(bincl.get("lists", []), list) else []
+        list_name = resolve_list_display_name_from_board_lists(board_lists, list_id) or "Без названия"
         cards = await pl.get_cards_for_list(list_id)
         cards_cache = memory.get("cards_cache", {})
         for card in cards:
@@ -1587,7 +1761,6 @@ class BotHandlers:
             if cid and name:
                 cards_cache[str(cid)] = str(name)
         memory["cards_cache"] = cards_cache
-        list_name = memory.get("lists_cache", {}).get(list_id, "Список")
 
         if not cards:
             await query.message.reply_text(
@@ -1616,7 +1789,7 @@ class BotHandlers:
             return
         await query.answer()
         card_id = query.data.split(":", 1)[1]
-        memory = self._ensure_memory(user_id)
+        self._ensure_memory(user_id)
         state = self._state_store.get(user_id)
         await self._remember_forum_group_by_chat_id(
             context,
@@ -1654,6 +1827,7 @@ class BotHandlers:
 
         board = await pl.get_board_context()
         bincl = board.get("included", {})
+        blists = bincl.get("lists", []) if isinstance(bincl.get("lists", []), list) else []
         blabels = bincl.get("labels", []) if isinstance(bincl.get("labels", []), list) else []
         bcard_labels = bincl.get("cardLabels", []) if isinstance(bincl.get("cardLabels", []), list) else []
         labels_by_id: dict[str, str] = {}
@@ -1670,7 +1844,7 @@ class BotHandlers:
             if ln:
                 card_label_names.append(ln)
 
-        list_name = memory.get("lists_cache", {}).get(str(current_list_id), "Список")
+        list_name = resolve_list_display_name_from_board_lists(blists, current_list_id)
         title = card.get("name") or "Без названия"
         comment_rows: list[str] = []
         for comment in comments:
@@ -1678,7 +1852,7 @@ class BotHandlers:
             if text:
                 comment_rows.append(" ".join(text.split()))
         body = render_single_card_in_column(
-            list_name=str(list_name),
+            list_name=list_name,
             card=card if isinstance(card, dict) else {},
             card_label_names=card_label_names,
             task_lists=task_lists,
@@ -1705,6 +1879,12 @@ class BotHandlers:
             parse_mode="HTML",
             disable_web_page_preview=True,
         )
+        history_col = list_name or "Без названия"
+        self._append_dm_preview_view_history(
+            update,
+            state,
+            f"просматриваю карточку «{title}» в колонке «{history_col}».",
+        )
 
     async def handle_show_card_snapshot(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -1729,6 +1909,22 @@ class BotHandlers:
             card_text,
             reply_markup=self._card_view_button(card_id),
         )
+        pl = self._planka_for_state(state)
+        try:
+            snap_card = (await pl.get_card(card_id)).get("item") or {}
+            lid = snap_card.get("listId")
+            board = await pl.get_board_context()
+            inc = board.get("included", {}) or {}
+            board_lists = inc.get("lists", []) if isinstance(inc.get("lists", []), list) else []
+            list_name = resolve_list_display_name_from_board_lists(board_lists, lid) or "Без названия"
+            snap_title = str(snap_card.get("name") or "").strip() or "Без названия"
+            self._append_dm_preview_view_history(
+                update,
+                state,
+                f"просматриваю карточку «{snap_title}» в колонке «{list_name}».",
+            )
+        except Exception:
+            logger.exception("Failed to resolve card title/list for view history")
         self._state_store.set(user_id, state)
 
     async def handle_confirm_create_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1763,27 +1959,71 @@ class BotHandlers:
             )
             return
         pl = self._planka_for_state(state)
+        parsed = ParsedCommand.model_validate(command)
+        parsed.column = str(list_name)
+
+        board_snap_before_execute: str | None = None
+        if self._settings.board_llm_diff_report_enabled and command_mutates_planka_board(parsed):
+            board_snap_before_execute, _, _ = await self._build_general_snapshot(state)
+
         created = await pl.create_list(str(list_name))
         new_list_id = (created.get("item") or {}).get("id")
         if new_list_id:
             state["default_list_id"] = str(new_list_id)
-        parsed = ParsedCommand.model_validate(command)
-        parsed.column = str(list_name)
         self._set_runtime_mode(state, self._get_llm_mode(update, state))
         outcome = await self._executor.execute(parsed, state)
+
+        report_override_ok: str | None = None
+        if board_snap_before_execute is not None:
+            snap_after_ok, _, _ = await self._build_general_snapshot(state)
+            override_ok, diff_err_ok = await self._try_board_diff_llm_report(
+                snapshot_before=board_snap_before_execute,
+                snapshot_after=snap_after_ok,
+                outcome=outcome,
+                pipeline_trace=None,
+            )
+            if diff_err_ok:
+                await query.message.reply_text(
+                    diff_err_ok,
+                    reply_markup=self._reply_markup_for_chat(update, state),
+                )
+                state["pending_create_list"] = None
+                self._state_store.set(user_id, state)
+                await self._on_card_created(update, context, state, outcome)
+                await self._notify_card_topic(update, context, state, outcome)
+                self._state_store.set(user_id, state)
+                return
+            report_override_ok = override_ok
+
         await self._on_card_created(update, context, state, outcome)
+        topic_ov = str(report_override_ok).strip() if report_override_ok else None
         notify_status, topic_notes, _topic_hist = await self._notify_card_topic(
-            update, context, state, outcome
+            update,
+            context,
+            state,
+            outcome,
+            topic_report_override=topic_ov,
         )
         state["pending_create_list"] = None
         self._state_store.set(user_id, state)
-        final_reply = self._build_executor_report(
-            state,
-            outcome,
-            notify_status,
-            topic_notes=topic_notes,
-            include_links=not self._is_in_saved_card_topic(update, state),
-        )
+        include_links = not self._is_in_saved_card_topic(update, state)
+        if topic_ov:
+            final_reply = self._compose_override_executor_reply(
+                state=state,
+                outcome=outcome,
+                notify_status=notify_status,
+                topic_notes=topic_notes,
+                include_links=include_links,
+                core_report=topic_ov,
+            )
+        else:
+            final_reply = self._build_executor_report(
+                state,
+                outcome,
+                notify_status,
+                topic_notes=topic_notes,
+                include_links=include_links,
+            )
         reply_markup = self._executor_success_reply_markup(update, state, outcome)
         await query.message.reply_text(final_reply, reply_markup=reply_markup)
 
@@ -1835,10 +2075,13 @@ class BotHandlers:
             )
             return
 
+        board_snap_before_execute: str | None = None
         try:
             command = ParsedCommand.model_validate(pending)
             command = command.model_copy(update={"confirmed": True})
             self._set_runtime_mode(state, self._get_llm_mode(update, state))
+            if self._settings.board_llm_diff_report_enabled and command_mutates_planka_board(command):
+                board_snap_before_execute, _, _ = await self._build_general_snapshot(state)
             outcome = await self._executor.execute(command, state)
         except Exception:
             logger.exception("Executor failed from confirmation callback")
@@ -1854,40 +2097,121 @@ class BotHandlers:
         state["awaiting_confirmation"] = False
         state["pending_command"] = None
 
+        mode = self._get_llm_mode(update, state)
+        source_chat_id = update.effective_chat.id if update.effective_chat else user_id
+        source_is_dm = source_chat_id == user_id
+
         if not outcome.success:
             self._state_store.set(user_id, state)
-            failed_reply = self._build_executor_report(
-                state,
-                outcome,
-                notify_status="skip",
-                topic_notes={},
-                include_links=False,
-            )
+            failed_reply: str
+            if board_snap_before_execute is not None:
+                snap_after, _, _ = await self._build_general_snapshot(state)
+                override_fail, diff_err = await self._try_board_diff_llm_report(
+                    snapshot_before=board_snap_before_execute,
+                    snapshot_after=snap_after,
+                    outcome=outcome,
+                    pipeline_trace=None,
+                )
+                if diff_err:
+                    await query.message.reply_text(
+                        diff_err,
+                        reply_markup=self._reply_markup_for_chat(update, state),
+                    )
+                    if mode in ("general", "card_context"):
+                        self._append_history(state, update, source_is_dm, "user", "да")
+                        self._append_history(state, update, source_is_dm, "assistant", diff_err)
+                        self._state_store.set(user_id, state)
+                    return
+                failed_reply = override_fail or self._build_executor_report(
+                    state,
+                    outcome,
+                    notify_status="skip",
+                    topic_notes={},
+                    include_links=False,
+                )
+            else:
+                failed_reply = self._build_executor_report(
+                    state,
+                    outcome,
+                    notify_status="skip",
+                    topic_notes={},
+                    include_links=False,
+                )
             await query.message.reply_text(
                 failed_reply,
                 reply_markup=self._reply_markup_for_chat(update, state),
             )
+            if mode in ("general", "card_context"):
+                self._append_history(state, update, source_is_dm, "user", "да")
+                self._append_history(state, update, source_is_dm, "assistant", failed_reply)
+                self._state_store.set(user_id, state)
             return
 
+        report_override_ok: str | None = None
+        if board_snap_before_execute is not None:
+            snap_after_ok, _, _ = await self._build_general_snapshot(state)
+            override_ok, diff_err_ok = await self._try_board_diff_llm_report(
+                snapshot_before=board_snap_before_execute,
+                snapshot_after=snap_after_ok,
+                outcome=outcome,
+                pipeline_trace=None,
+            )
+            if diff_err_ok:
+                await query.message.reply_text(
+                    diff_err_ok,
+                    reply_markup=self._reply_markup_for_chat(update, state),
+                )
+                if mode in ("general", "card_context"):
+                    self._append_history(state, update, source_is_dm, "user", "да")
+                    self._append_history(state, update, source_is_dm, "assistant", diff_err_ok)
+                self._state_store.set(user_id, state)
+                await self._on_card_created(update, context, state, outcome)
+                _, _, topic_history_entries = await self._notify_card_topic(update, context, state, outcome)
+                self._state_store.set(user_id, state)
+                for group_id, thread_id, ttext in topic_history_entries:
+                    self._append_history_for_forum_thread(
+                        state,
+                        group_chat_id=group_id,
+                        thread_id=thread_id,
+                        role="assistant",
+                        text=ttext,
+                    )
+                self._state_store.set(user_id, state)
+                return
+            report_override_ok = override_ok
+
         await self._on_card_created(update, context, state, outcome)
+        topic_ov = str(report_override_ok).strip() if report_override_ok else None
         notify_status, topic_notes, topic_history_entries = await self._notify_card_topic(
-            update, context, state, outcome
-        )
-        self._state_store.set(user_id, state)
-        final_reply = self._build_executor_report(
+            update,
+            context,
             state,
             outcome,
-            notify_status,
-            topic_notes=topic_notes,
-            include_links=not self._is_in_saved_card_topic(update, state),
+            topic_report_override=topic_ov,
         )
+        self._state_store.set(user_id, state)
+        include_links = not self._is_in_saved_card_topic(update, state)
+        if topic_ov:
+            final_reply = self._compose_override_executor_reply(
+                state=state,
+                outcome=outcome,
+                notify_status=notify_status,
+                topic_notes=topic_notes,
+                include_links=include_links,
+                core_report=topic_ov,
+            )
+        else:
+            final_reply = self._build_executor_report(
+                state,
+                outcome,
+                notify_status,
+                topic_notes=topic_notes,
+                include_links=include_links,
+            )
 
         reply_markup = self._executor_success_reply_markup(update, state, outcome)
         await query.message.reply_text(final_reply, reply_markup=reply_markup)
 
-        mode = self._get_llm_mode(update, state)
-        source_chat_id = update.effective_chat.id if update.effective_chat else user_id
-        source_is_dm = source_chat_id == user_id
         if mode in ("general", "card_context"):
             self._append_history(state, update, source_is_dm, "user", "да")
             for group_id, thread_id, ttext in topic_history_entries:
@@ -2082,7 +2406,7 @@ class BotHandlers:
             return
         user_id = update.effective_user.id
         if user_id not in self._allowed_user_ids:
-            await update.effective_message.reply_text("Доступ запрещен для этого пользователя.")
+            await self._reply_unauthorized_onboarding(update)
             return
         state = self._state_store.get(user_id)
         source_chat_id = update.effective_chat.id if update.effective_chat else user_id
@@ -2093,12 +2417,72 @@ class BotHandlers:
         await self._sync_state_from_card_topic(update, state)
         await self._handle_reset_context(update, state, source_is_dm)
 
+    async def handle_add_user(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_user or not update.effective_message:
+            return
+        inviter_id = update.effective_user.id
+        if inviter_id not in self._allowed_user_ids:
+            await self._reply_unauthorized_onboarding(update)
+            return
+        args = context.args or []
+        if not args:
+            await update.effective_message.reply_text(
+                "Укажите числовой Telegram ID одного пользователя, например:\n/add_user 123456789"
+            )
+            return
+        raw = str(args[0]).strip()
+        try:
+            target_id = int(raw)
+        except ValueError:
+            await update.effective_message.reply_text(
+                "Нужен один числовой ID (только цифры, без пробелов и букв)."
+            )
+            return
+        if target_id <= 0:
+            await update.effective_message.reply_text("ID должен быть положительным числом.")
+            return
+        if target_id == inviter_id:
+            await update.effective_message.reply_text("Нельзя добавить самого себя.")
+            return
+
+        already = target_id in self._allowed_user_ids
+        if not already:
+            if target_id not in self._settings.allowed_telegram_user_ids:
+                self._state_store.add_extra_allowed_user_id(target_id)
+            self._allowed_user_ids.add(target_id)
+
+        inviter_state = self._state_store.get(inviter_id)
+        target_state = self._state_store.get(target_id)
+        bid = inviter_state.get("personal_planka_board_id")
+        lid = inviter_state.get("personal_planka_default_list_id")
+        if bid:
+            target_state["personal_planka_board_id"] = str(bid)
+            if lid:
+                target_state["personal_planka_default_list_id"] = str(lid)
+            else:
+                target_state.pop("personal_planka_default_list_id", None)
+        else:
+            target_state.pop("personal_planka_board_id", None)
+            target_state.pop("personal_planka_default_list_id", None)
+        self._state_store.set(target_id, target_state)
+
+        if already:
+            await update.effective_message.reply_text(
+                f"Пользователь {target_id} уже был в списке доступа. "
+                f"Привязка к доске обновлена по вашей текущей настройке."
+            )
+        else:
+            await update.effective_message.reply_text(
+                f"Пользователь {target_id} добавлен. Он будет работать с той же доской Planka, что и вы; "
+                f"личные сообщения боту и история в личке у него отдельные."
+            )
+
     async def handle_desk_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_user or not update.effective_message:
             return
         user_id = update.effective_user.id
         if user_id not in self._allowed_user_ids:
-            await update.effective_message.reply_text("Доступ запрещен для этого пользователя.")
+            await self._reply_unauthorized_onboarding(update)
             return
         state = self._state_store.get(user_id)
         await self._ensure_personal_board(user_id, state)
@@ -2120,7 +2504,7 @@ class BotHandlers:
             return
         user_id = update.effective_user.id
         if user_id not in self._allowed_user_ids:
-            await update.effective_message.reply_text("Доступ запрещен для этого пользователя.")
+            await self._reply_unauthorized_onboarding(update)
             return
         state = self._state_store.get(user_id)
         await self._ensure_personal_board(user_id, state)
@@ -2130,6 +2514,7 @@ class BotHandlers:
         self._state_store.set(user_id, state)
         try:
             await self._reply_with_labels_snapshot(update, state)
+            self._append_dm_preview_view_history(update, state, "просматриваю Список лейблов.")
         except Exception:
             logger.exception("Failed to build labels snapshot for /lables")
             await update.effective_message.reply_text(
@@ -2295,17 +2680,28 @@ class BotHandlers:
         mode: str,
         source_is_dm: bool,
         preface_text: str | None = None,
+        report_body_override: str | None = None,
     ) -> None:
         """Уведомление тем карточек, ответ в чате источника, история general."""
+        reply_msg = update.effective_message
+        if not reply_msg:
+            return
+
         if not outcome.success:
-            failed_reply = self._build_executor_report(
-                state,
-                outcome,
-                notify_status="skip",
-                topic_notes={},
-                include_links=False,
-            )
-            await update.message.reply_text(
+            if report_body_override and str(report_body_override).strip():
+                failed_reply = str(report_body_override).strip()
+            else:
+                failed_reply = self._build_executor_report(
+                    state,
+                    outcome,
+                    notify_status="skip",
+                    topic_notes={},
+                    include_links=False,
+                )
+            preface_fail = str(preface_text or "").strip()
+            if preface_fail:
+                failed_reply = f"{preface_fail}\n\n{failed_reply}"
+            await reply_msg.reply_text(
                 failed_reply, reply_markup=self._reply_markup_for_chat(update, state)
             )
             if mode in ("general", "card_context"):
@@ -2315,24 +2711,40 @@ class BotHandlers:
             return
 
         await self._on_card_created(update, context, state, outcome)
+        topic_override = str(report_body_override).strip() if report_body_override else None
         notify_status, topic_notes, topic_history_entries = await self._notify_card_topic(
-            update, context, state, outcome
-        )
-        self._state_store.set(user_id, state)
-        final_reply = self._build_executor_report(
+            update,
+            context,
             state,
             outcome,
-            notify_status,
-            topic_notes=topic_notes,
-            include_links=not self._is_in_saved_card_topic(update, state),
+            topic_report_override=topic_override,
         )
+        self._state_store.set(user_id, state)
+        include_links = not self._is_in_saved_card_topic(update, state)
+        if topic_override:
+            final_reply = self._compose_override_executor_reply(
+                state=state,
+                outcome=outcome,
+                notify_status=notify_status,
+                topic_notes=topic_notes,
+                include_links=include_links,
+                core_report=topic_override,
+            )
+        else:
+            final_reply = self._build_executor_report(
+                state,
+                outcome,
+                notify_status,
+                topic_notes=topic_notes,
+                include_links=include_links,
+            )
         preface = str(preface_text or "").strip()
         if preface:
             final_reply = f"{preface}\n\n{final_reply}"
 
         card_reply_markup = self._executor_success_reply_markup(update, state, outcome)
 
-        await update.message.reply_text(final_reply, reply_markup=card_reply_markup)
+        await reply_msg.reply_text(final_reply, reply_markup=card_reply_markup)
 
         if mode in ("general", "card_context"):
             self._append_history(state, update, source_is_dm, "user", user_text)
@@ -2352,7 +2764,7 @@ class BotHandlers:
             return
         user_id = update.effective_user.id
         if user_id not in self._allowed_user_ids:
-            await update.message.reply_text("Доступ запрещен для этого пользователя.")
+            await self._reply_unauthorized_onboarding(update)
             return
 
         user_text = update.message.text.strip()
@@ -2392,6 +2804,7 @@ class BotHandlers:
         if self._is_show_labels_request(user_text):
             try:
                 await self._reply_with_labels_snapshot(update, state)
+                self._append_dm_preview_view_history(update, state, "просматриваю Список лейблов.")
             except Exception:
                 logger.exception("Failed to build labels snapshot from text trigger")
                 await update.message.reply_text(
@@ -2517,9 +2930,12 @@ class BotHandlers:
                 pipeline_trace.set_outcome("Остановка на диалоге: без исполнителя Planka")
                 return
 
+            board_snap_before_execute: str | None = None
             try:
                 self._set_runtime_mode(state, mode)
                 pipeline_trace.add("07_executor_start", True, f"action={parsed.command.action}")
+                if self._settings.board_llm_diff_report_enabled and command_mutates_planka_board(parsed.command):
+                    board_snap_before_execute, _, _ = await self._build_general_snapshot(state)
                 outcome = await self._executor.execute(parsed.command, state)
             except Exception as exc:
                 logger.exception("Executor failed")
@@ -2529,7 +2945,9 @@ class BotHandlers:
                     "Ошибка на этапе исполнения команды в Planka. "
                     "LLM ответ сформировала, но исполнитель не смог завершить действие."
                 )
-                await update.message.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
+                em = update.effective_message
+                if em:
+                    await em.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
                 if mode in ("general", "card_context"):
                     self._append_history(state, update, source_is_dm, "user", user_text)
                     self._append_history(state, update, source_is_dm, "assistant", message)
@@ -2537,6 +2955,45 @@ class BotHandlers:
                 return
 
             pipeline_trace.add("07_executor", True, getattr(outcome, "text", "")[:200] or "ok")
+
+            report_override_for_present: str | None = None
+            if board_snap_before_execute is not None:
+                snap_after, _, _ = await self._build_general_snapshot(state)
+                override_text, diff_user_err = await self._try_board_diff_llm_report(
+                    snapshot_before=board_snap_before_execute,
+                    snapshot_after=snap_after,
+                    outcome=outcome,
+                    pipeline_trace=pipeline_trace,
+                )
+                if diff_user_err:
+                    em = update.effective_message
+                    if em:
+                        await em.reply_text(
+                            diff_user_err,
+                            reply_markup=self._reply_markup_for_chat(update, state),
+                        )
+                    if mode in ("general", "card_context"):
+                        self._append_history(state, update, source_is_dm, "user", user_text)
+                        self._append_history(state, update, source_is_dm, "assistant", diff_user_err)
+                    self._state_store.set(user_id, state)
+                    if outcome.success:
+                        await self._on_card_created(update, context, state, outcome)
+                        _, _, topic_history_entries = await self._notify_card_topic(
+                            update, context, state, outcome
+                        )
+                        self._state_store.set(user_id, state)
+                        for group_id, thread_id, ttext in topic_history_entries:
+                            self._append_history_for_forum_thread(
+                                state,
+                                group_chat_id=group_id,
+                                thread_id=thread_id,
+                                role="assistant",
+                                text=ttext,
+                            )
+                    pipeline_trace.set_outcome("Ошибка отчёта по снимкам (вторая LLM)")
+                    return
+                report_override_for_present = override_text
+
             pipeline_trace.set_outcome("Успех: ответ пользователю через present_outcome")
 
             await self._present_outcome_after_execute(
@@ -2549,6 +3006,7 @@ class BotHandlers:
                 mode,
                 source_is_dm,
                 preface_text=parsed.command.llm_reply,
+                report_body_override=report_override_for_present,
             )
         finally:
             pipeline_trace.write_file()

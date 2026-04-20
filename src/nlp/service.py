@@ -24,3 +24,19 @@ class NlpService:
                 raise RuntimeError(f"NLP provider failed: {exc}") from exc
 
         raise RuntimeError("Only NLP_PROVIDER=yandex is supported")
+
+    async def board_diff_report(
+        self,
+        *,
+        snapshot_before: str,
+        snapshot_after: str,
+        executor_notes: str,
+        pipeline_trace: Any | None = None,
+    ) -> str:
+        """Второй вызов LLM: текст отчёта по сравнению снимков доски (без tools)."""
+        return await self._yandex.board_diff_report(
+            snapshot_before=snapshot_before,
+            snapshot_after=snapshot_after,
+            executor_notes=executor_notes,
+            pipeline_trace=pipeline_trace,
+        )
