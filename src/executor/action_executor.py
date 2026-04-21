@@ -5,6 +5,11 @@ from typing import Any, Literal
 
 from src.nlp.contracts import ParsedCommand
 from src.planka.client import PlankaClient
+from src.planka.label_colors import (
+    format_label_with_color_slug,
+    is_allowed_label_color_slug,
+    slug_for_planka_api,
+)
 from src.planka.snapshot_render import (
     format_checklist_block,
     format_comments_block,
@@ -741,21 +746,52 @@ class ActionExecutor:
                     scope="board",
                     report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{name}» (уже есть)"],
                 )
-            await self._planka_req.create_label(name=name)
+            color_raw = (command.label_color or "").strip()
+            if color_raw and not is_allowed_label_color_slug(color_raw):
+                return ActionOutcome(
+                    text=(
+                        f"Неизвестный цвет лейбла: «{color_raw}». "
+                        "Используйте код цвета в скобках у лейбла в снимке доски."
+                    ),
+                    action=command.action,
+                    success=False,
+                    scope="board",
+                )
+            api_color = slug_for_planka_api(color_raw) if color_raw else "berry-red"
+            await self._planka_req.create_label(name=name, color=api_color)
+            display = format_label_with_color_slug(name, color_raw or api_color)
             return ActionOutcome(
                 text=f"🏷️ Добавлен новый лейбл «{name}».",
                 action=command.action,
                 success=True,
                 scope="board",
-                report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{name}»"],
+                report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{display}»"],
             )
 
         if command.action == "update_label":
             old_name = (command.label_name or "").strip()
             new_name = (command.label_new_name or command.title or "").strip()
-            if not old_name or not new_name:
+            color_raw = (command.label_color or "").strip()
+            if not old_name:
                 return ActionOutcome(
-                    text="Для переименования лейбла нужны старое и новое название.",
+                    text="Для изменения лейбла укажите его текущее название.",
+                    action=command.action,
+                    success=False,
+                    scope="board",
+                )
+            if not new_name and not color_raw:
+                return ActionOutcome(
+                    text="Укажите новое название лейбла и/или новый цвет.",
+                    action=command.action,
+                    success=False,
+                    scope="board",
+                )
+            if color_raw and not is_allowed_label_color_slug(color_raw):
+                return ActionOutcome(
+                    text=(
+                        f"Неизвестный цвет лейбла: «{color_raw}». "
+                        "Используйте код цвета в скобках у лейбла в снимке доски."
+                    ),
                     action=command.action,
                     success=False,
                     scope="board",
@@ -768,21 +804,57 @@ class ActionExecutor:
                     success=False,
                     scope="board",
                 )
-            found_new = await self._planka_req.find_label_by_name(new_name)
-            if found_new and str(found_new.get("id") or "") != str(found.get("id") or ""):
+            lid = str(found["id"])
+            current_name = str(found.get("name") or "").strip()
+            current_color_api = slug_for_planka_api(str(found.get("color") or "").strip())
+
+            if new_name:
+                found_new = await self._planka_req.find_label_by_name(new_name)
+                if found_new and str(found_new.get("id") or "") != lid:
+                    return ActionOutcome(
+                        text=f"Нельзя переименовать: лейбл «{new_name}» уже существует.",
+                        action=command.action,
+                        success=False,
+                        scope="board",
+                    )
+
+            name_for_patch: str | None = None
+            if new_name and new_name != current_name:
+                name_for_patch = new_name
+
+            color_for_patch: str | None = None
+            if color_raw:
+                want = slug_for_planka_api(color_raw)
+                if want != current_color_api:
+                    color_for_patch = want
+
+            if name_for_patch is None and color_for_patch is None:
+                snap_slug = str(found.get("color") or "").strip() or None
+                display_same = format_label_with_color_slug(current_name or old_name, snap_slug)
                 return ActionOutcome(
-                    text=f"Нельзя переименовать: лейбл «{new_name}» уже существует.",
+                    text=f"Лейбл «{current_name or old_name}» уже с таким названием и цветом.",
                     action=command.action,
-                    success=False,
+                    success=True,
                     scope="board",
+                    report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{display_same}» (без изменений)"],
                 )
-            await self._planka_req.update_label(str(found["id"]), new_name)
+
+            await self._planka_req.update_label(lid, name=name_for_patch, color=color_for_patch)
+            after_name = name_for_patch if name_for_patch is not None else (current_name or old_name)
+            slug_for_line = (color_raw or "").strip() or str(found.get("color") or "").strip() or None
+            display_after = format_label_with_color_slug(after_name, slug_for_line)
+            parts_msg: list[str] = []
+            if name_for_patch is not None:
+                parts_msg.append(f"название: «{old_name}» → «{after_name}»")
+            if color_for_patch is not None:
+                parts_msg.append("цвет обновлён")
+            summary = ", ".join(parts_msg) if parts_msg else "обновлён"
             return ActionOutcome(
-                text=f"Лейбл переименован: {old_name} -> {new_name}",
+                text=f"Лейбл обновлён ({summary}).",
                 action=command.action,
                 success=True,
                 scope="board",
-                report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{old_name}» → «{new_name}»"],
+                report_lines=[f"🏷️ ЛЕЙБЛЫ ДОСКИ:\n- 🏷️ «{display_after}»"],
             )
 
         if command.action == "delete_label":

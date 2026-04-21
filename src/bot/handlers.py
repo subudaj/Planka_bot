@@ -2,7 +2,7 @@ from typing import Any
 import logging
 import re
 
-from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.ext import ContextTypes
 
 from src.dialog.manager import DialogManager
@@ -37,6 +37,7 @@ from src.planka.snapshot_render import (
     build_tasks_index,
     render_single_card_in_column,
 )
+from src.bot.telegram_text import TELEGRAM_MAX_MESSAGE_LENGTH, send_text_in_telegram_limit
 
 MAIN_SELECT_BUTTON = "📋 Выбрать карточку"
 GROUP_SETUP_BUTTON = "🏢 Как подключить рабочую группу?"
@@ -47,6 +48,13 @@ SHOW_LABELS_TEXT = "покажи лейблы"
 CONFIRM_ACTION_YES_CALLBACK = "confirm_action_yes"
 CONFIRM_ACTION_NO_CALLBACK = "confirm_action_no"
 HISTORY_LIMIT = 10
+# Короткие callback_data: у Telegram лимит 64 байта UTF-8 на кнопку (иначе обрезание / несовпадение паттерна).
+CALLBACK_NAV_LIST_PREFIX = "nl:"
+CALLBACK_PICK_CARD_PREFIX = "pc:"
+LEGACY_NAV_LIST_PREFIX = "nav_show_cards:"
+LEGACY_OPEN_CARD_PREFIX = "open_card:"
+STATE_NAV_BOARD_LIST_IDS = "nav_board_list_ids"
+STATE_NAV_CARD_OPEN_IDS = "nav_card_open_ids"
 logger = logging.getLogger(__name__)
 
 BOARD_DIFF_LLM_FAILED_TEXT = (
@@ -111,6 +119,27 @@ class BotHandlers:
         self._planka = planka_client
         self._state_store = state_store
         self._memory_state: dict[int, dict[str, Any]] = {}
+
+    async def _reply_text_chunked(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        text: str,
+        reply_markup: Any = None,
+        parse_mode: str | None = None,
+        disable_web_page_preview: bool | None = None,
+        reply_to_message: Message | None = None,
+    ) -> None:
+        """Ответ пользователю с учётом лимита Telegram на длину одного сообщения."""
+        await send_text_in_telegram_limit(
+            update=update,
+            context=context,
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode=parse_mode,
+            disable_web_page_preview=disable_web_page_preview,
+            reply_to_message=reply_to_message or update.effective_message,
+        )
 
     async def _reply_unauthorized_onboarding(self, update: Update) -> None:
         msg = update.effective_message
@@ -610,9 +639,12 @@ class BotHandlers:
                 "На доске пока нет списков.", reply_markup=self._reply_markup_for_chat(update, state)
             )
             return
+        ordered = list(lists_cache.items())
+        state[STATE_NAV_BOARD_LIST_IDS] = [str(lid) for lid, _ in ordered]
+        self._state_store.set(user_id, state)
         keyboard = [
-            [InlineKeyboardButton(name, callback_data=f"nav_show_cards:{list_id}")]
-            for list_id, name in lists_cache.items()
+            [InlineKeyboardButton(name, callback_data=f"{CALLBACK_NAV_LIST_PREFIX}{i}")]
+            for i, (_, name) in enumerate(ordered)
         ]
         await update.message.reply_text(
             "Выберите список:",
@@ -1594,6 +1626,7 @@ class BotHandlers:
         self,
         *,
         update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
         state: dict[str, Any],
         command: ParsedCommand,
     ) -> bool:
@@ -1633,9 +1666,21 @@ class BotHandlers:
 
         card_text = await self._build_card_snapshot_text(target_card_id, state)
         if self._is_in_saved_card_topic(update, state):
-            await update.message.reply_text(card_text, reply_markup=ReplyKeyboardRemove())
+            await self._reply_text_chunked(
+                update,
+                context,
+                card_text,
+                reply_markup=ReplyKeyboardRemove(),
+                reply_to_message=update.message,
+            )
         else:
-            await update.message.reply_text(card_text, reply_markup=self._card_view_button(target_card_id))
+            await self._reply_text_chunked(
+                update,
+                context,
+                card_text,
+                reply_markup=self._card_view_button(target_card_id),
+                reply_to_message=update.message,
+            )
         return True
 
     async def _notify_card_topic(
@@ -1738,7 +1783,7 @@ class BotHandlers:
             await query.answer("Доступ запрещен", show_alert=True)
             return
         await query.answer()
-        list_id = query.data.split(":", 1)[1]
+        raw = (query.data or "").strip()
         memory = self._ensure_memory(user_id)
         state = self._state_store.get(user_id)
         await self._remember_forum_group_by_chat_id(
@@ -1750,6 +1795,29 @@ class BotHandlers:
         await self._ensure_personal_board(user_id, state)
         self._bind_planka_to_state(state)
         pl = self._planka_for_state(state)
+
+        list_id: str | None = None
+        if raw.startswith(CALLBACK_NAV_LIST_PREFIX):
+            idx_s = raw[len(CALLBACK_NAV_LIST_PREFIX) :]
+            try:
+                idx = int(idx_s)
+            except ValueError:
+                await query.answer("Неверные данные кнопки.", show_alert=True)
+                return
+            nav_ids = state.get(STATE_NAV_BOARD_LIST_IDS)
+            if not isinstance(nav_ids, list) or not (0 <= idx < len(nav_ids)):
+                await query.answer(
+                    "Список устарел. Нажмите «📋 Выбрать карточку» снова.",
+                    show_alert=True,
+                )
+                return
+            list_id = str(nav_ids[idx])
+        elif raw.startswith(LEGACY_NAV_LIST_PREFIX):
+            list_id = raw[len(LEGACY_NAV_LIST_PREFIX) :]
+        else:
+            logger.warning("Unexpected list navigation callback: %s", raw)
+            return
+
         self._state_store.set(user_id, state)
         board = await pl.get_board_context()
         bincl = board.get("included", {}) or {}
@@ -1764,21 +1832,36 @@ class BotHandlers:
                 cards_cache[str(cid)] = str(name)
         memory["cards_cache"] = cards_cache
 
+        reply_msg = query.message
         if not cards:
-            await query.message.reply_text(
+            await self._reply_text_chunked(
+                update,
+                context,
                 f"📁 {list_name}:\n(карточек нет)",
                 reply_markup=self._reply_markup_for_chat(update, state),
+                reply_to_message=reply_msg,
             )
             return
+        pick_ids: list[str] = []
         keyboard = []
+        pick_idx = 0
         for card in cards:
             cid = card.get("id")
             name = card.get("name")
             if cid and name:
-                keyboard.append([InlineKeyboardButton(str(name), callback_data=f"open_card:{cid}")])
-        await query.message.reply_text(
+                pick_ids.append(str(cid))
+                keyboard.append(
+                    [InlineKeyboardButton(str(name), callback_data=f"{CALLBACK_PICK_CARD_PREFIX}{pick_idx}")]
+                )
+                pick_idx += 1
+        state[STATE_NAV_CARD_OPEN_IDS] = pick_ids
+        self._state_store.set(user_id, state)
+        await self._reply_text_chunked(
+            update,
+            context,
             f"📁 {list_name}:",
             reply_markup=InlineKeyboardMarkup(keyboard),
+            reply_to_message=reply_msg,
         )
 
     async def handle_open_card(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1790,9 +1873,30 @@ class BotHandlers:
             await query.answer("Доступ запрещен", show_alert=True)
             return
         await query.answer()
-        card_id = query.data.split(":", 1)[1]
+        raw = (query.data or "").strip()
         self._ensure_memory(user_id)
         state = self._state_store.get(user_id)
+        card_id: str | None = None
+        if raw.startswith(CALLBACK_PICK_CARD_PREFIX):
+            idx_s = raw[len(CALLBACK_PICK_CARD_PREFIX) :]
+            try:
+                idx = int(idx_s)
+            except ValueError:
+                await query.answer("Неверные данные кнопки.", show_alert=True)
+                return
+            open_ids = state.get(STATE_NAV_CARD_OPEN_IDS)
+            if not isinstance(open_ids, list) or not (0 <= idx < len(open_ids)):
+                await query.answer(
+                    "Список карточек устарел. Снова выберите колонку кнопкой «📋 Выбрать карточку».",
+                    show_alert=True,
+                )
+                return
+            card_id = str(open_ids[idx])
+        elif raw.startswith(LEGACY_OPEN_CARD_PREFIX):
+            card_id = raw[len(LEGACY_OPEN_CARD_PREFIX) :]
+        else:
+            logger.warning("Unexpected open card callback: %s", raw)
+            return
         await self._remember_forum_group_by_chat_id(
             context,
             state,
@@ -1876,11 +1980,20 @@ class BotHandlers:
             lines.append(f'<a href="{topic_info.topic_url}">Перейти в работу в контексте этой карты</a>')
         else:
             lines.append("Карточка открыта. Пишите что нужно сделать.")
-        await query.message.reply_text(
-            "\n".join(lines),
+        full_text = "\n".join(lines)
+        use_html = len(full_text) <= TELEGRAM_MAX_MESSAGE_LENGTH
+        if not use_html and topic_info:
+            lines_plain = list(lines[:-1])
+            lines_plain.append(f"Перейти в работу: {topic_info.topic_url}")
+            full_text = "\n".join(lines_plain)
+        await self._reply_text_chunked(
+            update,
+            context,
+            full_text,
             reply_markup=self._reply_markup_for_chat(update, state),
-            parse_mode="HTML",
-            disable_web_page_preview=True,
+            parse_mode="HTML" if use_html else None,
+            disable_web_page_preview=True if use_html else None,
+            reply_to_message=query.message,
         )
         history_col = list_name or "Без названия"
         self._append_dm_preview_view_history(
@@ -1908,9 +2021,12 @@ class BotHandlers:
             logger.exception("Failed to render card snapshot")
             await query.message.reply_text("Не удалось показать карточку. Попробуйте еще раз.")
             return
-        await query.message.reply_text(
+        await self._reply_text_chunked(
+            update,
+            context,
             card_text,
             reply_markup=self._card_view_button(card_id),
+            reply_to_message=query.message,
         )
         pl = self._planka_for_state(state)
         try:
@@ -1986,9 +2102,12 @@ class BotHandlers:
                 pipeline_trace=None,
             )
             if diff_err_ok:
-                await query.message.reply_text(
+                await self._reply_text_chunked(
+                    update,
+                    context,
                     diff_err_ok,
                     reply_markup=self._reply_markup_for_chat(update, state),
+                    reply_to_message=query.message,
                 )
                 state["pending_create_list"] = None
                 self._state_store.set(user_id, state)
@@ -2028,7 +2147,13 @@ class BotHandlers:
                 include_links=include_links,
             )
         reply_markup = self._executor_success_reply_markup(update, state, outcome)
-        await query.message.reply_text(final_reply, reply_markup=reply_markup)
+        await self._reply_text_chunked(
+            update,
+            context,
+            final_reply,
+            reply_markup=reply_markup,
+            reply_to_message=query.message,
+        )
 
     async def handle_cancel_create_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -2116,9 +2241,12 @@ class BotHandlers:
                     pipeline_trace=None,
                 )
                 if diff_err:
-                    await query.message.reply_text(
+                    await self._reply_text_chunked(
+                        update,
+                        context,
                         diff_err,
                         reply_markup=self._reply_markup_for_chat(update, state),
+                        reply_to_message=query.message,
                     )
                     if mode in ("general", "card_context"):
                         self._append_history(state, update, source_is_dm, "user", "да")
@@ -2140,9 +2268,12 @@ class BotHandlers:
                     topic_notes={},
                     include_links=False,
                 )
-            await query.message.reply_text(
+            await self._reply_text_chunked(
+                update,
+                context,
                 failed_reply,
                 reply_markup=self._reply_markup_for_chat(update, state),
+                reply_to_message=query.message,
             )
             if mode in ("general", "card_context"):
                 self._append_history(state, update, source_is_dm, "user", "да")
@@ -2160,9 +2291,12 @@ class BotHandlers:
                 pipeline_trace=None,
             )
             if diff_err_ok:
-                await query.message.reply_text(
+                await self._reply_text_chunked(
+                    update,
+                    context,
                     diff_err_ok,
                     reply_markup=self._reply_markup_for_chat(update, state),
+                    reply_to_message=query.message,
                 )
                 if mode in ("general", "card_context"):
                     self._append_history(state, update, source_is_dm, "user", "да")
@@ -2213,7 +2347,13 @@ class BotHandlers:
             )
 
         reply_markup = self._executor_success_reply_markup(update, state, outcome)
-        await query.message.reply_text(final_reply, reply_markup=reply_markup)
+        await self._reply_text_chunked(
+            update,
+            context,
+            final_reply,
+            reply_markup=reply_markup,
+            reply_to_message=query.message,
+        )
 
         if mode in ("general", "card_context"):
             self._append_history(state, update, source_is_dm, "user", "да")
@@ -2494,7 +2634,7 @@ class BotHandlers:
         await self._sync_state_from_card_topic(update, state)
         self._state_store.set(user_id, state)
         try:
-            await self._reply_with_board_snapshot(update, state)
+            await self._reply_with_board_snapshot(update, context, state)
         except Exception:
             logger.exception("Failed to build board snapshot for /desk")
             await update.effective_message.reply_text(
@@ -2516,7 +2656,7 @@ class BotHandlers:
         await self._sync_state_from_card_topic(update, state)
         self._state_store.set(user_id, state)
         try:
-            await self._reply_with_labels_snapshot(update, state)
+            await self._reply_with_labels_snapshot(update, context, state)
             self._append_dm_preview_view_history(update, state, "просматриваю Список лейблов.")
         except Exception:
             logger.exception("Failed to build labels snapshot for /lables")
@@ -2664,16 +2804,25 @@ class BotHandlers:
         )
         return board_snapshot, (labels_list or "—"), (lists_list or "—")
 
-    async def _reply_with_board_snapshot(self, update: Update, state: dict[str, Any]) -> None:
+    async def _reply_with_board_snapshot(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict[str, Any]
+    ) -> None:
         snapshot, _, _ = await self._build_general_snapshot(state)
-        await update.effective_message.reply_text(
-            f"Текущий вид доски:\n\n{snapshot}",
+        body = f"Текущий вид доски:\n\n{snapshot}"
+        await self._reply_text_chunked(
+            update,
+            context,
+            body,
             reply_markup=self._reply_markup_for_chat(update, state),
         )
 
-    async def _reply_with_labels_snapshot(self, update: Update, state: dict[str, Any]) -> None:
+    async def _reply_with_labels_snapshot(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict[str, Any]
+    ) -> None:
         _, labels, _ = await self._build_general_snapshot(state)
-        await update.effective_message.reply_text(
+        await self._reply_text_chunked(
+            update,
+            context,
             f"Текущие лейблы:\n{labels}",
             reply_markup=self._reply_markup_for_chat(update, state),
         )
@@ -2716,8 +2865,12 @@ class BotHandlers:
             preface_fail = str(preface_text or "").strip()
             if preface_fail:
                 failed_reply = f"{preface_fail}\n\n{failed_reply}"
-            await reply_msg.reply_text(
-                failed_reply, reply_markup=self._reply_markup_for_chat(update, state)
+            await self._reply_text_chunked(
+                update,
+                context,
+                failed_reply,
+                reply_markup=self._reply_markup_for_chat(update, state),
+                reply_to_message=reply_msg,
             )
             if mode in ("general", "card_context"):
                 self._append_history(state, update, source_is_dm, "user", user_text)
@@ -2759,7 +2912,13 @@ class BotHandlers:
 
         card_reply_markup = self._executor_success_reply_markup(update, state, outcome)
 
-        await reply_msg.reply_text(final_reply, reply_markup=card_reply_markup)
+        await self._reply_text_chunked(
+            update,
+            context,
+            final_reply,
+            reply_markup=card_reply_markup,
+            reply_to_message=reply_msg,
+        )
 
         if mode in ("general", "card_context"):
             self._append_history(state, update, source_is_dm, "user", user_text)
@@ -2808,7 +2967,7 @@ class BotHandlers:
             return
         if self._is_show_board_request(user_text):
             try:
-                await self._reply_with_board_snapshot(update, state)
+                await self._reply_with_board_snapshot(update, context, state)
             except Exception:
                 logger.exception("Failed to build board snapshot from text trigger")
                 await update.message.reply_text(
@@ -2818,7 +2977,7 @@ class BotHandlers:
             return
         if self._is_show_labels_request(user_text):
             try:
-                await self._reply_with_labels_snapshot(update, state)
+                await self._reply_with_labels_snapshot(update, context, state)
                 self._append_dm_preview_view_history(update, state, "просматриваю Список лейблов.")
             except Exception:
                 logger.exception("Failed to build labels snapshot from text trigger")
@@ -2901,9 +3060,12 @@ class BotHandlers:
                 normalized, policy_error = self._enforce_card_topic_policy(parsed.command, state)
                 if policy_error:
                     pipeline_trace.add("04_policy_card_topic", False, policy_error)
-                    await update.message.reply_text(
+                    await self._reply_text_chunked(
+                        update,
+                        context,
                         policy_error,
                         reply_markup=self._reply_markup_for_chat(update, state),
+                        reply_to_message=update.message,
                     )
                     return
                 if normalized is not None:
@@ -2912,6 +3074,7 @@ class BotHandlers:
             if parsed.command.action == "show_card":
                 handled = await self._process_show_card_action(
                     update=update,
+                    context=context,
                     state=state,
                     command=parsed.command,
                 )
@@ -2935,8 +3098,12 @@ class BotHandlers:
                     reply_markup = self._confirmation_inline_keyboard()
                 else:
                     reply_markup = self._reply_markup_for_chat(update, state)
-                await update.message.reply_text(
-                    decision.response_text, reply_markup=reply_markup
+                await self._reply_text_chunked(
+                    update,
+                    context,
+                    decision.response_text,
+                    reply_markup=reply_markup,
+                    reply_to_message=update.message,
                 )
                 if mode in ("general", "card_context"):
                     self._append_history(state, update, source_is_dm, "user", user_text)
@@ -2962,7 +3129,13 @@ class BotHandlers:
                 )
                 em = update.effective_message
                 if em:
-                    await em.reply_text(message, reply_markup=self._reply_markup_for_chat(update, state))
+                    await self._reply_text_chunked(
+                        update,
+                        context,
+                        message,
+                        reply_markup=self._reply_markup_for_chat(update, state),
+                        reply_to_message=em,
+                    )
                 if mode in ("general", "card_context"):
                     self._append_history(state, update, source_is_dm, "user", user_text)
                     self._append_history(state, update, source_is_dm, "assistant", message)
@@ -2983,9 +3156,12 @@ class BotHandlers:
                 if diff_user_err:
                     em = update.effective_message
                     if em:
-                        await em.reply_text(
+                        await self._reply_text_chunked(
+                            update,
+                            context,
                             diff_user_err,
                             reply_markup=self._reply_markup_for_chat(update, state),
+                            reply_to_message=em,
                         )
                     if mode in ("general", "card_context"):
                         self._append_history(state, update, source_is_dm, "user", user_text)

@@ -1,129 +1,141 @@
 ---
 name: check-mistakes
-description: Diagnoses Telegram bot test failures by checking console output, finding request log files, sharing the log content with the user, tracing where user message sending leaves evidence, reporting the exact process step where execution stopped, and when the LLM drifts from strict JSON or actions format, drafting a broad ВАЖНО block for the system prompt with an example. Use when tests fail, when the bot returns errors, or when the user asks to run /check mistakes.
+description: Diagnoses Telegram bot issues by reading the latest debug logs (pipeline + LLM request logs), matching the user’s dialog fragment, stating whether the visible reply came from the main LLM, the Planka executor, or the secondary board-diff LLM, listing model→executor actions in exact API order with full per-tool arguments as the model sent (not only command names), answering any question in the invocation, and when needed drafting a ВАЖНО block for the system prompt. Use when tests fail, the bot misbehaves, or the user asks to run /check mistakes.
 ---
 
 # Check Mistakes
 
 ## Purpose
 
-Use this skill when a bot test fails or the bot behaves incorrectly.  
-Goal: quickly find where the process stopped and show clear evidence to the user.
+Use this skill when a bot test fails or behavior is wrong.  
+Goal: for the **concrete moment in the dialog** the user cares about, open the **latest relevant logs**, show **who produced the text in Telegram**, show **exactly which actions the model sent to the executor** — **not only names of commands, but the full concrete payload each time** (order + wording as logged: e.g. for `create_card` the exact title, column, etc., as **arguments_raw** / **arguments_parsed** in the log for **that** user message), and **answer any question** the user asked in the same message.
+
+## Кратко: как устроен поток (без кода)
+
+1. Пользователь пишет в Telegram.
+2. Бот подгружает доску, собирает контекст и отправляет запрос в **основную модель (LLM)** с инструментами (tools).
+3. Модель отвечает: либо **текстом** (`reply` / частично `message.content`), либо **набором вызовов инструментов** (действия на доске и служебные `reply` / `ask_user`).
+4. **Исполнитель** выполняет команды к Planka (не генерирует «мысль» модели — он применяет уже разобранные команды).
+5. Пользователю показывается итог. Здесь важны **два режима отчёта** (оба могут быть в одном сценарии по очереди):
+   - **Отчёт исполнителя** — сформированный текст результата работы исполнителя по факту выполнения (что сделано / ошибки / уточнения), когда не подменяется второй моделью.
+   - **Второй запрос к LLM (сравнение ДО и ПОСЛЕ)** — если для этого сообщения включена цепочка «снимок доски до изменений → выполнение → снимок после → отдельный запрос без tools», модель получает оба снимка и **комментарий исполнителя** и может **сформировать пользовательский отчёт по разнице**. В логе пайплайна это отдельный шаг (см. ниже). Отдельный `.md` в `llm_requests` для этого второго вызова **может не создаваться** — опора на шаг пайплайна и итог в чате.
+
+Имеет смысл держать в голове базовую цепочку из `LLM_REQUEST_FLOW.md` (загрузка доски → снимок → запрос к LLM → разбор → исполнение → ответ → история).
+
+## Где лежат логи (корень проекта = папка репозитория)
+
+Все пути ниже — от **корня проекта** (там же, где лежит код бота).
+
+| Что нужно | Каталог | Имя файла |
+|-----------|---------|-----------|
+| Полный запрос к **основной** LLM и ответ API | `debug_logs/llm_requests/` | `YYYYMMDD_HHMMSS_microseconds_<8 hex>.md` — сортировать по **времени в имени** или по дате изменения файла; брать **самые свежие** при разборе последнего сбоя |
+| Пошаговый след **одного** пользовательского сообщения (Telegram → … → исход) | `debug_logs/pipeline/` | `<trace_id>.md` — тот же формат времени + суффикс; внутри есть превью текста пользователя и список шагов |
+
+Подсказки для поиска в терминале: в stdout процесса бота встречаются строки `LLM_TRACE_FILE=` и `PIPELINE_FILE=` с **полным путём** к только что записанному файлу — их можно использовать, если смотришь вывод последнего запуска.
+
+**Что читать в первую очередь:** для ответа «кто сказал в чате» и «какие actions» по основному запросу — файл из `debug_logs/llm_requests/`. Для «на каком шаге остановилось» и «был ли второй LLM (ДО/ПОСЛЕ)» — соответствующий файл из `debug_logs/pipeline/`.
+
+## Что смотреть внутри файла LLM (`debug_logs/llm_requests/*.md`)
+
+- **`mode:`** в шапке — режим (`general` / `card` и т.д.).
+- Блок **`## Тело HTTP-запроса`** — в `messages` найти последнюю реплику пользователя (обычно последнее `role: user`) и убедиться, что это **тот же** фрагмент диалога.
+- Блок **`## Response`** (краткая сводка) — строки `response.message.tool_calls.names`, **`response.message.tool_calls.order (как в ответе API, сверху вниз)`** — порядок вызовов **как в ответе API**.
+- Блок **`## Response — assistant (...)`** — JSON с массивом `tool_calls`: для каждого элемента есть **`function_name`**, **`arguments_raw`** (как строка, в том виде, как пришло) и **`arguments_parsed`**. Это **главный источник** для перечисления действий **в том же порядке и написании**, что ушло к исполнителю. Для отчёта пользователю нужны **и имя инструмента, и все переданные поля/значения** (например для `create_card` — какие именно название карточки, колонка, описание, лейблы и т.д., **ровно как в логе** для этого ответа модели на **реплику из запроса**).
+- Блок **`## Routing`**:
+  - **`routing.text_source`** — откуда взят текст пользователю (`tool.reply`, `message.content`, `none`, и т.д.).
+  - **`routing.actions`** — краткий список имён действий (порядок должен совпадать с последовательностью tool calls).
+  - **`routing.llm_tool_calls_sequence_json`** — порядок и имена в виде JSON-массива (удобно копировать как есть).
+
+Если модель вернула только текст без инструментов — в чат ушёл **текст основной LLM** (смотри `routing.text_source` и содержимое ответа).
+
+## Что смотреть внутри файла pipeline (`debug_logs/pipeline/*.md`)
+
+- Поля в шапке: **`user_text`**, **`mode`**, при необходимости **`chat`**.
+- Раздел **`## Steps`** — последовательность шагов с пометками OK/FAIL. Типичные имена:
+  - **`02a_llm_payload_ready`**, **`02b_yandex_http`**, **`02c_yandex_response_received`**, **`02d_parse_llm_response`** — основной запрос к модели и разбор (если вместо них на шаге 2 стоит **`02_llm_yandex_and_parse` с FAIL** — сбой запроса/разбора до исполнителя);
+  - **`07_executor`** — исполнитель Planka;
+  - **`07b_board_diff_llm`** — **второй** запрос к LLM (отчёт по снимкам ДО/ПОСЛЕ), отдельного `.md` в `llm_requests` для него может не быть.
+
+Сопоставление файлов: по **времени** и по **точному совпадению текста пользователя** (`user_text` в pipeline и последняя реплика `user` в теле запроса в `llm_requests`).
 
 ## User-Friendly Response Rules
 
 1. Explain in simple language for non-developers.
 2. Do not reference code in explanations.
-3. Keep the main answer short: exactly 4 bullets (see Step F).
-4. If the cause is **LLM loose structure** (JSON / `actions` / command shape not matching the system prompt), add **after** those 4 bullets one extra block: **«ВАЖНО (вставить в системный промпт)»** with a broad rule plus example (see section below). Do not paste long log dumps into the main 4 bullets.
+3. Для **каждого** вызова скилла сначала выполни блок **«Обязательный порядок действий»** и **«Обязательный ответ по сути»** ниже.
+4. Если нужен короткий итог «где сломалось» — дополнительно можно использовать шаблон из Step F (4 строки), не дублируя длинные выгрузки в основном тексте.
 
-## Required First Actions
+## Обязательный порядок действий (каждый вызов)
 
-Always do these actions in this exact order:
+Выполняй **в таком порядке**, без пропусков:
 
-1. Check console output first.
-2. Find the request log file and share key log content in chat so the user can also inspect it.
-3. Check other places where sending a user message to Telegram leaves traces.
-4. Determine and report the exact step where the process got stuck.
+1. Определить маркеры кейса: **текст реплики пользователя** (главный ключ) и при необходимости текст ошибки/ответа бота.
+2. Открыть **самые новые** логи: сначала `debug_logs/pipeline/` (последние 1–3 файла по времени), найти файл, где в **`user_text`** есть нужная фраза **дословно** (или по согласованному фрагменту).
+3. Для того же момента времени открыть соответствующий файл из **`debug_logs/llm_requests/`** (подтвердить ту же реплику в теле запроса).
+4. Заполнить **«Обязательный ответ по сути»** (следующий раздел).
+5. При необходимости — консоль последнего запуска (ошибки, строки `PIPELINE_FILE=` / `LLM_TRACE_FILE=`).
+6. Если маркер пользователя в свежих логах **не найден** — явно написать, что искали и чего нет; не выдавать выдуманную причину.
 
-## Process Steps (source of truth)
+### Обязательный ответ по сути
 
-Use `LLM_REQUEST_FLOW.md` as the canonical sequence:
+Сформируй ответ так:
 
-1. Load board state from Planka
-2. Build snapshot and labels
-3. Build LLM request
-4. Parse LLM JSON response
-5. Resolve names to IDs
-6. Execute Planka API actions
-7. Send reply to user and save dialog history
+1. **Чей это ответ в Telegram** — однозначно:
+   - **Основная LLM** — если пользователю ушёл прямой текст из `reply` / `ask_user` или из `message.content` (сверь `routing.text_source` и ответ в логе).
+   - **Исполнитель (сводка выполнения)** — если были только action-tool calls, а итог в чате — отформатированный результат работы исполнителя **и** в пайплайне **нет** успешного сценария с телом от второй модели, **или** включён обход без подмены текста второй моделью.
+   - **Вторая LLM (отчёт ДО/ПОСЛЕ)** — если в pipeline есть шаг **`07b_board_diff_llm`** и итоговое сообщение пользователю строится из сравнения снимков (пользовательский текст отчёта может совпадать с этим сценарием; при сбое второй модели пользователь может увидеть запасной текст ошибки — укажи это отдельно).
 
-## Diagnostic Workflow
+2. **Какие actions передавались исполнителю и с каким заполнением** — для **каждого** вызова в порядке из лога:
+   - **имя команды** (как в `function_name`);
+   - **полный набор аргументов**, как модель их передала на **этот** запрос пользователя: не ограничивайся списком имён вроде `routing.actions` — нужно **конкретное содержимое** (для `create_card` — какое название карточки, в какую колонку, какие поля; для `reply` / `ask_user` — полный текст сообщения и т.п.). Опирайся на **`arguments_raw`** и при необходимости **`arguments_parsed`** в блоке **`## Response — assistant`**; при необходимости сверь порядок с **`response.message.tool_calls.order`**. Не переставляй, не сокращай и не переименовывай от себя. Если действий не было (только текст пользователю без tool calls) — явно напиши «действий к исполнителю не передавалось».
 
-Copy this checklist and complete it:
+3. **Вопрос из запроса пользователя** — если в сообщении с вызовом скилла был вопрос (например «почему бот так ответил?»), **ответь на него прямо**, опираясь на найденные логи.
+
+4. Кратко укажи **файлы-доказательства** (пути к прочитанным `.md`), чтобы пользователь мог открыть их сам.
+
+Дальше — при необходимости — узкий фрагмент лога в чат (без простыней).
+
+## Required First Actions (legacy checklist)
+
+Оставь для себя контрольный список:
 
 ```markdown
 Diagnostic progress:
-- [ ] Step A: Console checked
-- [ ] Step B: Request log found
-- [ ] Step C: Log excerpt shared with user
-- [ ] Step D: Telegram trace points reviewed
-- [ ] Step E: Stuck process step identified
-- [ ] Step F: Clear user report written
+- [ ] Найден pipeline-файл по user_text
+- [ ] Найден согласованный llm_requests-файл
+- [ ] Заполнены пункты «Обязательный ответ по сути» (в т.ч. **полные аргументы** каждой команды, не только имена)
+- [ ] При необходимости проверена консоль
 ```
 
-## Freshness and Match Validation (always after a fresh failure)
+## Process Steps (source of truth)
 
-Use this block every time the skill is run right after a failed test/error.
+Используй `LLM_REQUEST_FLOW.md` как каноническую последовательность шагов при привязке к номерам этапов.
 
-1. Time relevance first:
-   - Focus on **today's** events.
-   - Prefer the **latest** terminal output and the **latest** generated log files.
-   - If multiple files exist, pick the newest one; if needed, also check 1-2 files right before it.
-2. Near-last event rule:
-   - The failure evidence should be in the last (or near-last) events of the current day.
-   - If a chosen log looks old or unrelated, skip it and move to a newer candidate.
-3. User-text match rule:
-   - Split user-provided case into two parts:
-     - user message text (primary marker, highest priority),
-     - system error reply text (secondary marker, low priority).
-   - Always search **first** by user message text and require exact phrase match when possible.
-   - Use system error reply text only as additional confirmation, because it can repeat across many incidents.
-4. Search order for exact case matching:
-   - First: find the exact user phrase in newest logs/traces (request payloads, message history traces, Telegram handling traces).
-   - Second: in the same time window, verify nearby terminal error lines.
-   - Third: confirm that timeline is consistent (same run window, latest events).
-   - Example interpretation:
-     - If case includes `> Andrej Smirnov: привет, что ты умеешь?`, this phrase is the main key.
-     - Phrase like `Ошибка на этапе LLM: ...` is common and must not be the only evidence.
-5. If match is weak or missing:
-   - Do not claim final root cause.
-   - If only generic system error was found (but no user-phrase match), state that clearly.
-   - Report exactly what was found vs not found:
-     - found: <e.g. terminal error text / generic LLM stage failure line>,
-     - not found: <exact user message phrase in latest logs>.
-   - Then request the specific missing latest artifact needed to confirm the case.
-6. In final report:
-   - Briefly confirm that evidence is from the latest relevant logs/events and that phrase matching was checked.
+## Freshness and Match Validation
+
+1. Фокус на **сегодняшних** событиях и **самых новых** файлах.
+2. Сопоставление: **сначала** точная фраза пользователя из диалога.
+3. Если несколько кандидатов — брать **новейший** подходящий по смыслу и времени.
+4. Если совпадение слабое — не утверждать корневую причину; перечислить, что найдено и чего нет.
 
 ### Step A - Console
 
-- Review recent error output from the latest run/test.
-- Capture the main error message and immediate context.
+- Посмотреть последние ошибки и строки `PIPELINE_FILE=` / `LLM_TRACE_FILE=`.
 
-### Step B - Request Log File
+### Step B–C - Request Log File and Excerpt
 
-- Locate the latest request-related log file.
-- Prefer newest file by modification time.
-- If multiple candidates exist, choose the one that matches the failing run timestamp.
-
-### Step C - Share Log Excerpt
-
-- In chat, provide only a minimal excerpt that confirms the failure.
-- Include:
-  - timestamp,
-  - error line,
-  - nearby lines that show what happened before the failure.
+- Основной технический след основного запроса: `debug_logs/llm_requests/`.
+- Минимальный отрывок: timestamp, ключевые строки Routing, порядок tool calls и **для каждого вызова — аргументы** (или отсылка к тому, что полный набор уже вынесен в основной ответ).
 
 ### Step D - Trace Telegram Message Path
 
-Inspect all observable trace points related to user-message handling and outgoing Telegram replies (logs, debug files, runtime traces, history writes, queue/event traces if present).
-
-Goal: confirm how far the message traveled before failure.
+- Pipeline-файл: до какого шага дошла обработка; был ли `07b_board_diff_llm`.
 
 ### Step E - Identify Stuck Step
 
-Map collected evidence to `LLM_REQUEST_FLOW.md` and determine the last successful step.
+- `Last successful step` / `Failed at` по pipeline и `LLM_REQUEST_FLOW.md`.
 
-Output format:
-
-- `Last successful step: <number + short name>`
-- `Failed/blocked at: <number + short name>`
-- `Evidence: <1-3 short bullets>`
-
-### Step F - Final User Report Template
-
-Use this exact structure for the **first part** (always these 4 lines, nothing else before the optional block):
+### Step F - Final User Report Template (краткий итог поломки)
 
 ```markdown
 - Шаг с проблемой: <номер + короткое название шага>
@@ -132,11 +144,12 @@ Use this exact structure for the **first part** (always these 4 lines, nothing e
 - Как исправить: <конкретные действия по шагам, коротко>
 ```
 
-If data is incomplete, keep same format and write:
+Если данных мало:
+
 - `Причина: недостаточно данных`
 - `Как исправить: сначала получить <что именно не хватает>`
 
-**When the cause is LLM drifting from the executor contract** (wrong or invented field names, extra nesting, text instead of structured commands, ambiguous action types, partial JSON, mixing human explanation inside `actions`, etc.): **after** the 4 lines, append the block from section **«LLM: свободная интерпретация JSON / actions»** below. If the failure is not of that kind, do **not** add that block.
+**Когда причина — дрейф LLM от контракта** (JSON / tools / имена полей): после четырёх строк добавь блок из раздела **«LLM: свободная интерпретация JSON / actions»**.
 
 ## LLM: свободная интерпретация JSON / actions
 

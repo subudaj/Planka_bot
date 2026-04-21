@@ -63,6 +63,48 @@ class DialogManager:
                     ),
                 )
 
+        def _update_label_payload_empty(cmd: ParsedCommand) -> bool:
+            return not (cmd.label_new_name or "").strip() and not (cmd.label_color or "").strip()
+
+        def _update_label_old_name_missing(cmd: ParsedCommand) -> bool:
+            return not (cmd.label_name or "").strip()
+
+        if command.action == "update_label":
+            if _update_label_old_name_missing(command):
+                return DialogDecision(
+                    can_execute=False,
+                    response_text="Укажите текущее название лейбла (как в снимке доски).",
+                )
+            if _update_label_payload_empty(command):
+                return DialogDecision(
+                    can_execute=False,
+                    response_text="Укажите новое название лейбла и/или новый цвет (код в скобках в снимке доски).",
+                )
+
+        if command.action == "multi_action":
+            for raw_op in command.operations or []:
+                if not isinstance(raw_op, dict):
+                    continue
+                try:
+                    op = ParsedCommand.model_validate(raw_op)
+                except Exception:
+                    continue
+                if op.action != "update_label":
+                    continue
+                if _update_label_old_name_missing(op):
+                    return DialogDecision(
+                        can_execute=False,
+                        response_text="В пакете действий для смены лейбла не указано текущее название лейбла.",
+                    )
+                if _update_label_payload_empty(op):
+                    return DialogDecision(
+                        can_execute=False,
+                        response_text=(
+                            "В пакете действий для лейбла нужно указать новое имя и/или цвет "
+                            "(иначе нечего менять)."
+                        ),
+                    )
+
         if command.missing_fields:
             return DialogDecision(
                 can_execute=False,

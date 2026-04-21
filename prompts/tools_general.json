@@ -222,13 +222,44 @@
   {
     "function": {
       "name": "create_label",
-      "description": "Создать новый лейбл на доске.",
+      "description": "Создать новый лейбл на доске. Если пользователь указал цвет нового лейбла, передавай его сразу при создании. Цвет должен быть одним из допустимых системных значений Planka.",
       "parameters": {
         "type": "object",
         "properties": {
           "label_name": {
             "type": "string",
             "description": "Название нового лейбла."
+          },
+          "label_color": {
+            "type": "string",
+            "enum": [
+              "berry-red",
+              "pumpkin-orange",
+              "lagoon-blue",
+              "pink-tulip",
+              "light-mud",
+              "orange-peel",
+              "bright-moss",
+              "antique-blue",
+              "dark-granite",
+              "lagune-blue",
+              "sunny-grass",
+              "morning-sky",
+              "light-orange",
+              "midnight-blue",
+              "tank-green",
+              "gun-metal",
+              "wet-moss",
+              "red-burgundy",
+              "light-concrete",
+              "apricot-red",
+              "desert-sand",
+              "navy-blue",
+              "egg-yellow",
+              "coral-green",
+              "light-cocoa"
+            ],
+            "description": "Цвет нового лейбла в системном формате Planka."
           }
         },
         "required": ["label_name"]
@@ -238,7 +269,7 @@
   {
     "function": {
       "name": "update_label",
-      "description": "Переименовать существующий лейбл. Использовать только если лейбл точно найден в снэпшоте.",
+      "description": "Изменить существующий лейбл: переименовать его, изменить его цвет или сделать оба изменения сразу. Использовать только если лейбл точно найден в снэпшоте. Передавать как минимум одно из полей label_new_name или label_color. Цвет должен быть одним из допустимых системных значений Planka.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -249,9 +280,40 @@
           "label_new_name": {
             "type": "string",
             "description": "Новое название лейбла."
+          },
+          "label_color": {
+            "type": "string",
+            "enum": [
+              "berry-red",
+              "pumpkin-orange",
+              "lagoon-blue",
+              "pink-tulip",
+              "light-mud",
+              "orange-peel",
+              "bright-moss",
+              "antique-blue",
+              "dark-granite",
+              "lagune-blue",
+              "sunny-grass",
+              "morning-sky",
+              "light-orange",
+              "midnight-blue",
+              "tank-green",
+              "gun-metal",
+              "wet-moss",
+              "red-burgundy",
+              "light-concrete",
+              "apricot-red",
+              "desert-sand",
+              "navy-blue",
+              "egg-yellow",
+              "coral-green",
+              "light-cocoa"
+            ],
+            "description": "Новый цвет лейбла в системном формате Planka."
           }
         },
-        "required": ["label_name", "label_new_name"]
+        "required": ["label_name"]
       }
     }
   },

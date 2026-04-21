@@ -225,7 +225,7 @@ class YandexGptProvider:
             "tools": self._general_tools,
             "tool_choice": "auto",
             "temperature": 0.1,
-            "max_tokens": 2000,
+            "max_tokens": 4096,
             "stream": False,
         }
 
@@ -331,7 +331,7 @@ class YandexGptProvider:
                 {"role": "user", "content": user_payload},
             ],
             "temperature": 0.1,
-            "max_tokens": 4096,
+            "max_tokens": 8192,
             "stream": False,
         }
         if pipeline_trace is not None and hasattr(pipeline_trace, "add"):
@@ -925,6 +925,10 @@ def _normalize_action_payload(raw: dict[str, Any]) -> dict[str, Any]:
             payload["list_new_name"] = payload.get("new_name")
         elif payload.get("title"):
             payload["list_new_name"] = payload.get("title")
+
+    if str(payload.get("action") or "") in {"create_label", "update_label"}:
+        if payload.get("color") and not payload.get("label_color"):
+            payload["label_color"] = payload.get("color")
 
     for forbidden_key in ("card_id", "list_id", "label_id", "new_card_id", "status_text"):
         payload.pop(forbidden_key, None)

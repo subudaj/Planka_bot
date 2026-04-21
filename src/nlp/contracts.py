@@ -38,6 +38,7 @@ class ParsedCommand(BaseModel):
     labels: list[str] = Field(default_factory=list)
     label_name: str | None = None
     label_new_name: str | None = None
+    label_color: str | None = None
     checklist: list[str] = Field(default_factory=list)
     checklist_name: str | None = None
     checklist_new_name: str | None = None

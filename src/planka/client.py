@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -9,9 +10,56 @@ from typing import Any
 import httpx
 
 from src.config import Settings
+from src.planka.http_debug_log import is_get_list_cards_path, write_planka_http_dump
 from src.planka.mappers import normalize_name
 
 logger = logging.getLogger(__name__)
+
+
+class PlankaInvalidJsonError(RuntimeError):
+    """HTTP status OK, но тело ответа не удалось разобрать как ожидаемый JSON."""
+
+
+def _json_object_from_text(
+    method: str,
+    path: str,
+    text: str,
+    response: httpx.Response,
+    url: str,
+) -> dict[str, Any]:
+    if not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        content_type = response.headers.get("content-type", "")
+        preview = text[:400].replace("\n", " ")
+        logger.error(
+            "Planka non-JSON response %s: status=%s content_type=%r preview=%r",
+            url,
+            response.status_code,
+            content_type,
+            preview,
+        )
+        if not is_get_list_cards_path(path):
+            dump_path = write_planka_http_dump(
+                method=method,
+                path=path,
+                url=url,
+                response=response,
+                body_text=text,
+                note="json_decode_error",
+            )
+            if dump_path is not None:
+                logger.info("Planka HTTP dump сохранён: %s", dump_path)
+        raise PlankaInvalidJsonError(
+            f"Planka API returned non-JSON body for {url}: {exc}"
+        ) from exc
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list):
+        return {"items": data}
+    return {}
 
 
 def _list_name_matches_query(column_name: str, raw_list_name: Any) -> bool:
@@ -53,7 +101,7 @@ class PlankaClient:
 
     @staticmethod
     def _build_headers(settings: Settings) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
+        headers = {"Accept": "application/json", "Content-Type": "application/json"}
         if settings.planka_auth_mode == "api_key":
             headers["X-Api-Key"] = settings.planka_api_key
         else:
@@ -79,7 +127,19 @@ class PlankaClient:
                         json=json,
                     )
                     response.raise_for_status()
-                    return response.json() if response.content else {}
+                    text = response.text
+                    if is_get_list_cards_path(path):
+                        dump_path = write_planka_http_dump(
+                            method=method,
+                            path=path,
+                            url=url,
+                            response=response,
+                            body_text=text,
+                            note="GET_list_cards_raw",
+                        )
+                        if dump_path is not None:
+                            logger.info("Planka HTTP dump (карточки колонки): %s", dump_path)
+                    return _json_object_from_text(method, path, text, response, url)
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last_error = exc
                 if attempt >= retries:
@@ -115,7 +175,11 @@ class PlankaClient:
         return []
 
     async def get_cards_for_list(self, list_id: str) -> list[dict[str, Any]]:
-        data = await self._request("GET", f"/api/lists/{list_id}/cards")
+        try:
+            data = await self._request("GET", f"/api/lists/{list_id}/cards")
+        except PlankaInvalidJsonError as exc:
+            logger.warning("Cards for list %s unavailable (invalid JSON): %s", list_id, exc)
+            return []
         items = data.get("items", [])
         if isinstance(items, list):
             return items
@@ -422,8 +486,20 @@ class PlankaClient:
             json=payload,
         )
 
-    async def update_label(self, label_id: str, name: str) -> dict[str, Any]:
-        payload = {"name": name}
+    async def update_label(
+        self,
+        label_id: str,
+        *,
+        name: str | None = None,
+        color: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = name
+        if color is not None:
+            payload["color"] = color
+        if not payload:
+            raise ValueError("update_label requires at least one of: name, color")
         return await self._request("PATCH", f"/api/labels/{label_id}", json=payload)
 
     async def delete_label(self, label_id: str) -> dict[str, Any]:

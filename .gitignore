@@ -6,3 +6,6 @@ __pycache__/
 .mypy_cache/
 data/
 *.db
+debug_logs/
+.DS_Store
+**/.DS_Store
