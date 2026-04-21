@@ -29,6 +29,7 @@ from src.nlp.service import NlpService
 from src.reporting.command_mutations import command_mutates_planka_board
 from src.reporting.executor_notes import format_executor_notes_for_board_diff
 from src.planka.client import PlankaClient
+from src.planka.label_colors import format_label_with_color_slug
 from src.planka.mappers import normalize_name
 from src.planka.snapshot_render import (
     append_card_inner_lines,
@@ -293,16 +294,16 @@ class BotHandlers:
             "checklist_delete",
             "checklist_complete",
             "checklist_uncomplete",
+            "create_list",
+            "create_label",
         }
 
     @staticmethod
     def _card_topic_blocked_board_actions() -> set[str]:
         return {
             "create_card",
-            "create_list",
             "update_list",
             "delete_list",
-            "create_label",
             "update_label",
             "delete_label",
         }
@@ -665,7 +666,8 @@ class BotHandlers:
             lid = label.get("id")
             name = label.get("name")
             if lid and name:
-                labels_by_id[str(lid)] = str(name)
+                cslug = str(label.get("color") or "").strip()
+                labels_by_id[str(lid)] = format_label_with_color_slug(str(name), cslug or None)
         card_label_names: list[str] = []
         cid_key = str(card_id)
         for pair in card_labels:
@@ -1835,7 +1837,8 @@ class BotHandlers:
             lid = label.get("id")
             name = label.get("name")
             if lid and name:
-                labels_by_id[str(lid)] = str(name)
+                cslug = str(label.get("color") or "").strip()
+                labels_by_id[str(lid)] = format_label_with_color_slug(str(name), cslug or None)
         card_label_names: list[str] = []
         for pair in bcard_labels:
             if str(pair.get("cardId") or "") != str(card_id):
@@ -2543,7 +2546,8 @@ class BotHandlers:
             lid = label.get("id")
             name = label.get("name")
             if lid and name:
-                labels_by_id[str(lid)] = str(name)
+                cslug = str(label.get("color") or "").strip()
+                labels_by_id[str(lid)] = format_label_with_color_slug(str(name), cslug or None)
 
         labels_on_card: dict[str, list[str]] = {}
         for row in card_labels:
@@ -2594,7 +2598,13 @@ class BotHandlers:
         lists_sorted = sorted(lists, key=lambda x: x.get("position") or 0)
         lines: list[str] = []
         labels_sorted = sorted(labels, key=lambda x: x.get("position") or 0)
-        label_rows = [str(label.get("name") or "").strip() for label in labels_sorted if str(label.get("name") or "").strip()]
+        label_rows: list[str] = []
+        for label in labels_sorted:
+            nm = str(label.get("name") or "").strip()
+            if not nm:
+                continue
+            cslug = str(label.get("color") or "").strip()
+            label_rows.append(format_label_with_color_slug(nm, cslug or None))
         if label_rows:
             lines.append("🏷️ ЛЕЙБЛЫ ДОСКИ:")
             for name in label_rows:
@@ -2638,7 +2648,12 @@ class BotHandlers:
 
         board_snapshot = "\n".join(lines).strip() or "Доска пуста."
         labels_list = ", ".join(
-            [str(label.get("name")) for label in sorted(labels, key=lambda x: x.get("position") or 0) if label.get("name")]
+            format_label_with_color_slug(
+                str(lb.get("name")),
+                (str(lb.get("color") or "").strip() or None),
+            )
+            for lb in sorted(labels, key=lambda x: x.get("position") or 0)
+            if lb.get("name")
         )
         lists_list = ", ".join(
             [
